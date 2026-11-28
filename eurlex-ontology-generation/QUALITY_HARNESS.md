@@ -218,6 +218,29 @@ refined ontology; the refinement applies the links file
   lenient (correct + close) per method and target, missed links, and coverage
   (`link_stats`, also in `batch_report.py` as `concept_links`).
 
+### 0h. Checks of an element against its own sentence
+
+`utils/rule_checks.py` compares every rule and concept with the sentence it rests on. The functions
+are pure: they report issues and change nothing. `scripts/batch_report.py` runs them offline.
+
+| Code | Meaning |
+|---|---|
+| `quote_missing`, `quote_header`, `quote_not_in_text`, `quote_fragment` | the quote is not a full sentence of the chunk |
+| `entity_not_in_quote` | party, asset or class is not named in the quote (aliases, or at least half of the content words) |
+| `modal_mismatch` | the modal points to another rule kind (shall: duty, may: permission, shall not: prohibition) |
+| `modal_ambiguous`, `no_modal` | several kinds of modal and no verb to tell them apart; no modal at all |
+| `operator_mismatch` | the operator of a time constraint contradicts the wording ("not later than" with `gteq`) |
+| `party_is_asset`, `asset_is_party`, `passive_agent` | swapped or wrong slots ("shall be borne by Jordan" with another party) |
+
+A sentence ends at the full stop, so the points of a list stay with their introduction. When a
+sentence has several modals, the one in front of the verb of the action counts. An element with
+several quotes has an issue only if all of its quotes have it.
+
+The report has four more sections: `layers` (rules and concepts supported by at least one approved
+chunk, or by none, and what stopped each unapproved chunk), `checks` (refined ontology),
+`revision_checks` (chunk ontologies before the merge) and `identity` (concepts that share a Wikidata
+or EuroVoc identifier).
+
 ### 1. Inconsistent typing
 | Layer | Where | What it does |
 |---|---|---|

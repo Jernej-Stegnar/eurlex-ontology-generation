@@ -4,7 +4,10 @@ The numbers are the baseline the pipeline changes are measured against:
 rules per type, what the cleanup/normaliser changed or deleted, which reviewer
 weaknesses were discarded and why, missing concepts, chunks re-reviewed
 although their ontology did not change, and source concepts that cannot be
-found in the refined ontology.
+found in the refined ontology. `layers`, `checks` and `identity` measure the
+second supervisor feedback: what comes only from chunks that never passed review,
+elements that contradict their own sentence (utils/rule_checks.py), and concepts
+that share a Wikidata / EuroVoc identifier.
 
 Example (files copied from a Colab run, see data/09_baseline/):
   uv run python scripts/batch_report.py \
@@ -22,6 +25,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import pandas as pd
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -29,8 +33,14 @@ from eurlex_ontology_generation.utils.concept_linking import link_stats  # noqa:
 from eurlex_ontology_generation.utils.ontology_merge_common.entity_resolution import (  # noqa: E402
     group_key,
 )
+from eurlex_ontology_generation.utils.rule_checks import (  # noqa: E402
+    class_issues,
+    party_keys,
+    rule_issues,
+)
 
 RULE_KINDS = ("permissions", "prohibitions", "duties")
+MAX_CHECK_EXAMPLES = 40
 
 
 def _load(value):
@@ -289,6 +299,113 @@ def coverage_report(source_ontos, refined, merge_coverages=None) -> dict:
     return out
 
 
+def _approved_chunks(reviews) -> dict[str, bool]:
+    """Verdict per chunk as the merge reads it: the latest review, if it judged a revision."""
+    latest = _latest_round(reviews)
+    ok = latest["approved"].astype(str).str.lower().eq("true") & (latest["round"].fillna(0).astype(int) >= 1)
+    return dict(zip(latest["chunk_id"], ok.tolist()))
+
+
+def _layer(element: dict) -> str:
+    return "core" if (element.get("support") or {}).get("approved_chunks") else "unreviewed"
+
+
+def layers_report(refined: dict, reviews=None, blocking=()) -> dict:
+    """Rules and concepts supported by at least one approved chunk (core) or by none."""
+    rules = {layer: Counter() for layer in ("core", "unreviewed")}
+    for k in RULE_KINDS:
+        for r in (refined.get("rights_model") or {}).get(k) or []:
+            rules[_layer(r)][k] += 1
+    concepts = Counter(_layer(c) for s in ("classes", "individuals") for c in refined.get(s) or [])
+    out: dict = {
+        "rules": {layer: {"total": sum(c.values()), **{k: c[k] for k in RULE_KINDS}} for layer, c in rules.items()},
+        "concepts": {layer: concepts[layer] for layer in ("core", "unreviewed")},
+    }
+    if reviews is not None:
+        approved = _approved_chunks(reviews)
+        n = sum(approved.values())
+        out["chunks"] = {"approved": n, "unapproved": len(approved) - n}
+        blocked = {}
+        for _, row in _latest_round(reviews).iterrows():
+            if approved[row["chunk_id"]]:
+                continue
+            codes = Counter(f.get("code") for f in _load(row.get("automatic_checks")) or []
+                            if isinstance(f, dict) and f.get("severity") != "info")
+            blocked[row["chunk_id"]] = {"section": str(row.get("text") or "").split("\n")[0].lstrip("§ "),
+                                        "findings": dict(codes.most_common()),
+                                        "blocking": sorted(c for c in codes if c in blocking)}
+        out["unapproved_chunks"] = dict(sorted(blocked.items()))
+    return out
+
+
+def _tally(items) -> dict:
+    """items: (layer, element kind, label, issues) -> elements per issue code and layer."""
+    total, flagged, codes, examples = Counter(), Counter(), defaultdict(Counter), defaultdict(list)
+    for layer, kind, label, issues in items:
+        total[layer] += 1
+        flagged[layer] += bool(issues)
+        for code in {i["code"] for i in issues}:
+            codes[code][layer] += 1
+        for i in issues:
+            examples[i["code"]].append(f"[{layer}] {kind} {label}: {i['detail'][:140]}")
+    return {
+        "elements": dict(total), "with_issues": dict(flagged),
+        "by_code": {c: {"total": sum(n.values()), **n} for c, n in
+                    sorted(codes.items(), key=lambda x: -sum(x[1].values()))},
+        "examples": {c: v[:MAX_CHECK_EXAMPLES] for c, v in sorted(examples.items())},
+    }
+
+
+def checks_report(refined: dict, text_of: dict[str, str]) -> dict:
+    """Refined rules and concepts that contradict the sentence they rest on."""
+    parties = party_keys(refined)
+    rules = [(_layer(r), k, str(r.get("action_label") or r.get("action")), rule_issues(k, r, text_of, parties))
+             for k in RULE_KINDS for r in (refined.get("rights_model") or {}).get(k) or []]
+    concepts = [(_layer(c), s, str(c.get("name")), class_issues(c, text_of))
+                for s in ("classes", "individuals") for c in refined.get(s) or []]
+    return {"rules": _tally(rules), "concepts": _tally(concepts)}
+
+
+def revision_checks_report(revisions, approved: dict[str, bool]) -> dict:
+    """The same checks on the rules of the chunk ontologies, before the merge (latest round)."""
+    rules = []
+    for _, row in _latest_round(revisions).iterrows():
+        onto = _load(row["ontology"])
+        if not isinstance(onto, dict):
+            continue
+        layer = "core" if approved.get(row["chunk_id"]) else "unreviewed"
+        parties, text_of = party_keys(onto), {row["chunk_id"]: row["text"]}
+        for k in RULE_KINDS:
+            for r in (onto.get("rights_model") or {}).get(k) or []:
+                rules.append((layer, k, f"{row['chunk_id']} {r.get('action_label') or r.get('action')}",
+                              rule_issues(k, r, text_of, parties)))
+    return _tally(rules)
+
+
+def identity_report(refined: dict) -> dict:
+    """Concepts that share an identifier, with type, relation and method of each link."""
+    groups: dict[str, dict[str, str]] = defaultdict(dict)
+    for section in ("classes", "individuals"):
+        for c in refined.get(section) or []:
+            method = c.get("link_method") or {}
+            if c.get("wikidata"):
+                groups[f"wikidata:{c['wikidata']}"][c["name"]] = (
+                    f"{c.get('type')}, {c.get('wikidata_relation', 'exact')}, {method.get('wikidata', 'gazetteer')}")
+            ev = c.get("eurovoc") or {}
+            if ev.get("id"):
+                groups[f"eurovoc:{ev['id']}"][c["name"]] = (
+                    f"{c.get('type')}, {ev.get('relation')}, {method.get('eurovoc')}")
+    shared = {k: v for k, v in groups.items() if len(v) > 1}
+    return {"shared_identifiers": len(shared),
+            "concepts_involved": len({name for v in shared.values() for name in v}), "groups": shared}
+
+
+def _blocking_codes() -> set[str]:
+    path = Path(__file__).resolve().parent.parent / "conf/base/parameters_ontology_review.yml"
+    params = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return set(params["ontology_review"]["approval_thresholds"]["blocking_codes"])
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--candidates")
@@ -320,6 +437,15 @@ def main() -> None:
             coverages = [json.loads(Path(f).read_text(encoding="utf-8")) for f in args.merge_coverage]
             report["merge_coverage"] = coverage_report(ontos, refined, coverages)
         report["concept_links"] = link_stats(refined)
+        report["layers"] = layers_report(refined, reviews, _blocking_codes())
+        texts: dict[str, str] = {}
+        for df in (candidates, revisions):
+            if df is not None and "text" in df:
+                texts.update(df.dropna(subset=["text"]).set_index("chunk_id")["text"].to_dict())
+        report["checks"] = checks_report(refined, texts)
+        report["identity"] = identity_report(refined)
+    if revisions is not None and reviews is not None:
+        report["revision_checks"] = revision_checks_report(revisions, _approved_chunks(reviews))
 
     text = json.dumps(report, indent=2, ensure_ascii=False)
     if args.out:

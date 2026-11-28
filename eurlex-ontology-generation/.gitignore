@@ -31,6 +31,7 @@ data/**
 AGENTS.md
 CLAUDE.md
 PLAN.md
+PLAN_2.md
 
 # also keep all .gitkeep files
 !.gitkeep
