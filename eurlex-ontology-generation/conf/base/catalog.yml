@@ -181,6 +181,15 @@ refined_ontology:
     indent: 2
     ensure_ascii: false
 
+# Elements only from chunks that never passed review (utils/review_layers.py):
+# not in the core ontology above until a person promotes them.
+unreviewed_ontology:
+  type: json.JSONDataset
+  filepath: data/07_model_output/eurlex_odrl_ontology_unreviewed.json
+  save_args:
+    indent: 2
+    ensure_ascii: false
+
 refinement_report:
   type: json.JSONDataset
   filepath: data/08_reporting/ontology_refinement_report.json
@@ -194,5 +203,9 @@ ontology_rdf_graph:
   copy_mode: assign
 
 shacl_report_graph:
+  type: MemoryDataset
+  copy_mode: assign
+
+unreviewed_rdf_graph:
   type: MemoryDataset
   copy_mode: assign

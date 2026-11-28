@@ -33,6 +33,10 @@ from eurlex_ontology_generation.utils.concept_linking import link_stats  # noqa:
 from eurlex_ontology_generation.utils.ontology_merge_common.entity_resolution import (  # noqa: E402
     group_key,
 )
+from eurlex_ontology_generation.utils.review_layers import (  # noqa: E402
+    combine_layers,
+    layer_of,
+)
 from eurlex_ontology_generation.utils.rule_checks import (  # noqa: E402
     class_issues,
     party_keys,
@@ -307,7 +311,8 @@ def _approved_chunks(reviews) -> dict[str, bool]:
 
 
 def _layer(element: dict) -> str:
-    return "core" if (element.get("support") or {}).get("approved_chunks") else "unreviewed"
+    """review_status.layer (refinement with review layers), else approved support."""
+    return layer_of(element)
 
 
 def layers_report(refined: dict, reviews=None, blocking=()) -> dict:
@@ -412,6 +417,8 @@ def main() -> None:
     p.add_argument("--reviews")
     p.add_argument("--revisions")
     p.add_argument("--refined", help="refined (or merged) ontology JSON")
+    p.add_argument("--unreviewed", help="unreviewed layer JSON (eurlex_odrl_ontology_unreviewed.json): "
+                                        "counted together with --refined")
     p.add_argument("--merge-coverage", nargs="*", default=[],
                    help="merge coverage JSON files (data/08_reporting/merge_coverage/*.json)")
     p.add_argument("--batch-id", type=int, help="keep only rows of this batch")
@@ -431,6 +438,8 @@ def main() -> None:
         report["revisions"] = revisions_report(revisions)
     if args.refined:
         refined = json.loads(Path(args.refined).read_text(encoding="utf-8"))
+        if args.unreviewed:
+            refined = combine_layers(refined, json.loads(Path(args.unreviewed).read_text(encoding="utf-8")))
         source = _latest_round(revisions) if revisions is not None else candidates
         if source is not None:
             ontos = [o for o in (_load(v) for v in source["ontology"]) if isinstance(o, dict)]

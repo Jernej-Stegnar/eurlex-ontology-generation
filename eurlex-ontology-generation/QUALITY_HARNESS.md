@@ -130,7 +130,8 @@ reports repaired vs removed.
 - `approval_thresholds.blocking_codes` (rule_from_recital, ungrounded_value,
   modal_without_rule, missing_not_addressed) block approval by themselves.
   Unapproved chunks are still merged (`exclude_unapproved: false`), counted in
-  `support.chunks` but not in `support.approved_chunks`.
+  `support.chunks` but not in `support.approved_chunks`; the refinement then
+  keeps them out of the core ontology (review layers, section 0i).
 - Unchanged revisions: a revision with the same content as the ontology
   reviewed in the previous round (provenance aside) reuses that review instead
   of calling the judge (`status: reused_unchanged`); if it was not approved the
@@ -241,6 +242,38 @@ chunk, or by none, and what stopped each unapproved chunk), `checks` (refined on
 `revision_checks` (chunk ontologies before the merge) and `identity` (concepts that share a Wikidata
 or EuroVoc identifier).
 
+### 0i. Review layers: core and unreviewed
+
+Elements that come only from chunks that never passed review stay out of the core
+ontology (`utils/review_layers.py`).
+
+- **One merge, two layers.** The merge still takes every chunk, so a concept has
+  one name in both layers and the coverage check (0f) sees everything. Every class,
+  rule, relationship, pattern and example carries `support.approved_chunks`; a
+  class the merge defines from a rule of an approved chunk counts as approved.
+- **Why a chunk is out.** `load_partition_revisions` joins the latest review of
+  each chunk; the partition provenance keeps it as `chunk_reviews` (blocking codes,
+  warnings, scores, verified weaknesses, round). The refinement reads them
+  (`chunk_reviews_directory`).
+- **`review_status`** on every element: `approved` (approved support),
+  `human_approved` (a decision), `referenced_by_core_rule` (a concept used by a
+  core rule, kept so that the rule is complete), `unreviewed` or `rejected`, plus
+  the layer and, for unreviewed elements, the verdict of each chunk.
+- **Outputs.** The refinement writes the core (`refined_ontology`) and the
+  unreviewed layer (`unreviewed_ontology`); `layers: all` puts everything in the
+  core, as before. The export writes `eurlex_odrl_ontology_unreviewed.ttl`: it
+  `owl:imports` the core, reuses the IRIs of the core entities, puts its rules in
+  `pol:unreviewed/act/<CELEX>` and gives every element `eo:reviewStatus` and one
+  `eo:reviewReason` per chunk. SHACL on the core can fail the run; the layer is
+  validated together with the core and only reported (`unreviewed_layer` in the
+  export summary).
+- **Decisions.** `promote_rule` and `approve_chunk` move unreviewed elements into
+  the core; `reject_rule` keeps a rule out with the decision recorded. Events
+  `curated_rule_promoted`, `curated_concept_promoted`, `curated_rule_rejected`
+  (actor `human`). The curation workbench validates decisions on both layers.
+- `scripts/link_concepts.py` links the concepts of both layers;
+  `scripts/batch_report.py --unreviewed` counts both.
+
 ### 1. Inconsistent typing
 | Layer | Where | What it does |
 |---|---|---|
@@ -287,8 +320,9 @@ The refined ontology has separate `classes` and `individuals` (with
   chunk is approved. Reviews are stored per `(chunk_id, round)`; the revision
   reads the latest round.
 - The merge joins the latest verdict and records `support.approved_chunks`
-  for every class and rule; `exclude_unapproved: true` merges only approved
-  chunks.
+  for every class and rule; the refinement splits core and unreviewed layer on it
+  (0i). `exclude_unapproved: true` merges only approved chunks (the others are then
+  lost, not kept in the unreviewed layer).
 
 ## Evaluation harness
 ```bash

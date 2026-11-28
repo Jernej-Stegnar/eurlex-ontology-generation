@@ -67,7 +67,10 @@ Always name the pipeline: a bare `kedro run` runs every pipeline, including all 
    ```
    Refined ontology `data/07_model_output/eurlex_odrl_ontology_refined.json`, Turtle
    `data/07_model_output/eurlex_odrl_ontology.ttl`, reports in `data/08_reporting/`
-   (SHACL, merge coverage, refinement review queue, removed items).
+   (SHACL, merge coverage, refinement review queue, removed items). These hold only what
+   passed review; the rest is in the unreviewed layer
+   (`eurlex_odrl_ontology_unreviewed.json` / `.ttl`, which imports the core), with the
+   reason of each chunk, until a person promotes it.
 4. **Concept linking** (Wikidata + EuroVoc / EU corporate bodies; ReLiK, CC BY-NC-SA 4.0):
    ```
    uv run --extra linking python scripts/link_concepts.py index        # once
@@ -83,7 +86,7 @@ Parameters live in `conf/base/parameters_<pipeline>.yml` (namespaced:
 ## Evaluate
 
 ```
-uv run python scripts/batch_report.py --candidates ... --reviews ... --revisions ... --refined ... --out report.json
+uv run python scripts/batch_report.py --candidates ... --reviews ... --revisions ... --refined ... --unreviewed ... --out report.json
 uv run python scripts/make_annotation_sheet.py --n 120 --annotator A          # typing gold set
 uv run python scripts/make_annotation_sheet.py --links --n 60 --annotator A   # link gold set
 uv run python scripts/evaluate_ontology.py data/07_model_output/eurlex_odrl_ontology_refined.json \
@@ -100,6 +103,8 @@ comparing the gazetteer with itself (see `QUALITY_HARNESS.md`).
 `scripts/curation.py list|show|accept` reviews proposals written by the curation agent
 (`uv run --extra agent python -m eurlex_ontology_generation.agent.mcp_server --root .`). The
 agent never edits the ontology; only accepted decisions are applied by the refinement.
+Decisions on the review layers: `promote_rule` / `reject_rule` (one rule of the unreviewed layer)
+and `approve_chunk` (every element of a chunk goes to the core).
 
 ## Tests
 

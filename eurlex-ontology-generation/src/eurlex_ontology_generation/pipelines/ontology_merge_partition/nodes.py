@@ -14,6 +14,7 @@ from eurlex_ontology_generation.utils.ontology_merge_common.entity_resolution im
     cluster_entities,
     extract_entities,
 )
+from eurlex_ontology_generation.utils.review_layers import chunk_verdict
 
 
 # Load one revisions partition file (data/04_feature/ontology_revisions/part_XXX.csv).
@@ -25,7 +26,9 @@ from eurlex_ontology_generation.utils.ontology_merge_common.entity_resolution im
 # When reviews_directory is given, each revision gets the verdict of its
 # latest review round as an `approved` column. The merge then records, for
 # every class and rule, how much of its support comes from approved chunks
-# (support.approved_chunks), so consumers can filter by confidence.
+# (support.approved_chunks): the refinement splits the ontology into a core and
+# an unreviewed layer on it (utils/review_layers.py). `review_verdict` keeps what
+# the latest review said (blocking codes, scores), to show why a chunk is out.
 def load_partition_revisions(part_id: int, revisions_directory: str,
                              reviews_directory: str | None = None,
                              exclude_unapproved: bool = False) -> pd.DataFrame:
@@ -43,6 +46,7 @@ def load_partition_revisions(part_id: int, revisions_directory: str,
                      .drop(columns="_r").reset_index(drop=True))
 
     revisions["approved"] = False
+    revisions["review_verdict"] = json.dumps(chunk_verdict({}, False))
     review_path = Path(reviews_directory) / f"part_{part_id:03d}.csv" if reviews_directory else None
     if review_path and review_path.exists():
         reviews = pd.read_csv(review_path, encoding="utf-8")
@@ -55,6 +59,10 @@ def load_partition_revisions(part_id: int, revisions_directory: str,
         # round 0 reviewed the candidate, so only rounds >= 1 judge a revision
         reviewed_revision = latest.set_index("chunk_id")["round"] >= 1
         revisions["approved"] = revisions["chunk_id"].map(verdict & reviewed_revision).fillna(False)
+        by_chunk = {r["chunk_id"]: r for r in latest.astype(object).where(latest.notna(), None).to_dict("records")}
+        revisions["review_verdict"] = [
+            json.dumps(chunk_verdict(by_chunk.get(cid) or {}, bool(ok)), ensure_ascii=False)
+            for cid, ok in zip(revisions["chunk_id"], revisions["approved"])]
         if exclude_unapproved:
             revisions = revisions[revisions["approved"]].reset_index(drop=True)
 
@@ -80,8 +88,22 @@ def merge_partition(  # noqa: PLR0913
     )
     provenance["validation_issues"] = validate_merged_ontology(merged)
     attach_coverage(merged, provenance, fail_on_silent_loss)
+    provenance["chunk_reviews"] = chunk_reviews(revisions)
 
     return merged, provenance, cluster_report
+
+
+# Review verdict of every merged chunk (read by the refinement for the review layers)
+def chunk_reviews(revisions: pd.DataFrame) -> dict[str, dict]:
+    if "review_verdict" not in revisions.columns:
+        return {}
+    out = {}
+    for cid, value in zip(revisions["chunk_id"], revisions["review_verdict"]):
+        try:
+            out[str(cid)] = json.loads(value)
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 # Coverage of the merge (every source concept -> canonical, or dropped with a reason).

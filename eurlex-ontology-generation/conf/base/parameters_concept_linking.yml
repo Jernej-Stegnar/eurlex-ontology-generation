@@ -7,6 +7,8 @@
 #   !uv run --extra linking python scripts/link_concepts.py link --apply
 concept_linking:
   refined_path: data/07_model_output/eurlex_odrl_ontology_refined.json
+  # review layers: the concepts of the unreviewed layer are linked as well
+  unreviewed_path: data/07_model_output/eurlex_odrl_ontology_unreviewed.json
   links_path: data/05_model_input/concept_links.json        # read by ontology_refinement.links_path
   index_directory: data/02_intermediate/linking/eurovoc_index
   # chunk texts (chunk_id + text/chunk_text); ReLiK runs on the chunks a concept comes from

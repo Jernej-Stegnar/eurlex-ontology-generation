@@ -30,9 +30,13 @@ from pydantic import BaseModel, Field, model_validator
 
 from ..pipelines.ontology_refinement.nodes import load_curation, refine_ontology
 from ..utils.entity_linking import load_gazetteer
+from ..utils.review_layers import combine_layers, load_chunk_reviews
 from ..utils.vocabulary import load_vocabulary
 
-DecisionType = Literal["set_typing", "merge_entities", "remove_rule", "promote_class", "demote_class"]
+# promote_rule / reject_rule / approve_chunk act on the review layers (utils/review_layers.py):
+# they move unreviewed rules (or every element of a chunk) into the core, or keep a rule out
+DecisionType = Literal["set_typing", "merge_entities", "remove_rule", "promote_class", "demote_class",
+                       "promote_rule", "reject_rule", "approve_chunk"]
 
 
 class Decision(BaseModel):
@@ -45,7 +49,8 @@ class Decision(BaseModel):
     kind: Literal["class", "individual"] | None = Field(None, description="(set_typing)")
     entities: list[str] | None = Field(None, description="Names to merge (merge_entities).")
     into: str | None = Field(None, description="Target name (merge_entities).")
-    rule_id: str | None = Field(None, description="Rule id (remove_rule).")
+    rule_id: str | None = Field(None, description="Rule id (remove_rule, promote_rule, reject_rule).")
+    chunk_id: str | None = Field(None, description="Chunk whose elements all go to the core (approve_chunk).")
     rationale: str = Field(..., min_length=10, description="Why: cite the text or source.")
     evidence: list[str] = Field(default_factory=list, description="Quotes, CELEX numbers, URLs.")
     item_id: str | None = Field(None, description="Review-queue item this resolves.")
@@ -53,7 +58,8 @@ class Decision(BaseModel):
     @model_validator(mode="after")
     def _fields_for_type(self):
         need = {"set_typing": ["entity"], "promote_class": ["entity"], "demote_class": ["entity"],
-                "merge_entities": ["entities", "into"], "remove_rule": ["rule_id"]}[self.type]
+                "merge_entities": ["entities", "into"], "remove_rule": ["rule_id"],
+                "promote_rule": ["rule_id"], "reject_rule": ["rule_id"], "approve_chunk": ["chunk_id"]}[self.type]
         missing = [f for f in need if not getattr(self, f)]
         if missing:
             raise ValueError(f"{self.type} needs {missing}")
@@ -104,6 +110,9 @@ class Workbench:
         self.curation_path = self.root / p["ontology_refinement"]["curation_path"]
         self.min_docs = int(p["ontology_refinement"].get("min_documents_for_class", 3))
         self.refined_path = self.root / "data/07_model_output/eurlex_odrl_ontology_refined.json"
+        self.unreviewed_path = self.root / "data/07_model_output/eurlex_odrl_ontology_unreviewed.json"
+        self.chunk_reviews_dir = self.root / p["ontology_refinement"].get(
+            "chunk_reviews_directory", "data/05_model_input/ontology_merges_partition_provenance")
         self.report_path = self.root / "data/08_reporting/ontology_refinement_report.json"
         self.base_iri = p.get("ontology_export", {}).get("base_iri", "https://w3id.org/eurlex-odrl/")
         self.vocab = load_vocabulary()
@@ -115,11 +124,17 @@ class Workbench:
         return json.loads(path.read_text(encoding="utf-8"))
 
     def _current(self) -> tuple[dict, dict]:
-        """Refined ontology and report for the current accepted decisions."""
+        """Refined ontology (core and unreviewed layer together) and report for the
+        current accepted decisions."""
         if self.refined_path.exists() and self.report_path.exists():
-            return self._read_json(self.refined_path), self._read_json(self.report_path)
-        return refine_ontology(self._read_json(self.merged_path), curation=load_curation(str(self.curation_path)),
-                               min_documents_for_class=self.min_docs)
+            unreviewed = self._read_json(self.unreviewed_path) if self.unreviewed_path.exists() else None
+            return combine_layers(self._read_json(self.refined_path), unreviewed), self._read_json(self.report_path)
+        return self._refine(load_curation(str(self.curation_path)))
+
+    def _refine(self, curation: list[dict]) -> tuple[dict, dict]:
+        return refine_ontology(self._read_json(self.merged_path), curation=curation,
+                               min_documents_for_class=self.min_docs,
+                               chunk_reviews=load_chunk_reviews(str(self.chunk_reviews_dir)))
 
     def decisions(self, status: str | None = None) -> list[dict]:
         if not self.curation_path.exists():
@@ -275,8 +290,8 @@ class Workbench:
         from ..utils.rdf_export import export_rdf
         from ..utils.rdf_validate import reasoner_check, validate_graph
 
-        refined, report = refine_ontology(self._read_json(self.merged_path), curation=curation,
-                                          min_documents_for_class=self.min_docs)
+        # both layers in one graph: a decision is checked whatever layer it touches
+        refined, report = self._refine(curation)
         graph, _ = export_rdf(refined, self.base_iri)
         _, _, shacl = validate_graph(graph, base_iri=self.base_iri)
         out = {"shacl": shacl["results_by_severity"],
@@ -315,6 +330,12 @@ class Workbench:
                 problems.append(f"unknown entity {n}")
         if d.get("rule_id") and d["rule_id"] not in rule_ids:
             problems.append(f"unknown rule {d['rule_id']}")
+        if d.get("chunk_id"):
+            chunks = {p.get("chunk_id") for e in refined.get("classes", []) + refined.get("individuals", [])
+                      + [r for rs in refined["rights_model"].values() for r in rs]
+                      for p in e.get("provenance") or [] if isinstance(p, dict)}
+            if d["chunk_id"] not in chunks:
+                problems.append(f"no element comes from chunk {d['chunk_id']}")
         if d.get("is_a") and d["is_a"] not in self.vocab.upper:
             problems.append(f"is_a must be one of {self.vocab.upper_names}")
         return problems

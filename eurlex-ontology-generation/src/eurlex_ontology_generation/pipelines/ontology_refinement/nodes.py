@@ -16,6 +16,9 @@ Steps (no LLM involved; Wikidata is optional and off by default):
      relations; merge rules/relationships that became identical
   7. consistency report: rule-slot typing, undefined references, isolated
      entities, low-confidence decisions for human review
+  8. review layers (utils/review_layers.py): every element gets a
+     `review_status`; `split_review_layers` writes the core ontology and the
+     unreviewed layer (elements only from chunks that never passed review)
 """
 from __future__ import annotations
 
@@ -31,6 +34,8 @@ from ...utils.entity_linking import WikidataLinker, load_gazetteer
 from ...utils.ontology_normalize import CORE_ENTITIES, split_composite, type_entity
 from ...utils.ontology_schema import RULE_KINDS
 from ...utils.provenance import evidence_of, merge_evidence
+from ...utils.review_layers import assign_review_status, layer_counts, split_layers
+from ...utils.review_layers import load_chunk_reviews as _load_chunk_reviews
 from ...utils.vocabulary import load_vocabulary
 
 MAX_DESCRIPTIONS = 3
@@ -77,6 +82,16 @@ def load_concept_links(path: str | None) -> dict:
     return load_links(path)
 
 
+def load_chunk_reviews(directory: str | None) -> dict:
+    """Review verdict per chunk, from the partition merge provenance (`chunk_reviews`)."""
+    return _load_chunk_reviews(directory)
+
+
+def split_review_layers(refined: dict) -> tuple[dict, dict]:
+    """(core ontology, unreviewed layer) of a refined ontology with review_status."""
+    return split_layers(refined)
+
+
 def load_curation(path: str | None) -> list[dict]:
     """Accepted curation decisions (JSONL written by the MCP server / scripts/curation.py).
     Only `status: accepted` lines are applied; pending and rejected ones are ignored."""
@@ -95,14 +110,20 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                     vocabulary_path: str | None = None,
                     curation: list[dict] | None = None,
                     min_documents_for_class: int = 3,
-                    links: dict | None = None) -> tuple[dict, dict]:
+                    links: dict | None = None,
+                    chunk_reviews: dict | None = None,
+                    layers: str = "split") -> tuple[dict, dict]:
     """See module docstring. `curation` holds accepted decisions (set_typing,
     merge_entities, remove_rule, promote_class, demote_class); they are applied
     last, so a person's decision always wins over heuristics.
     Classes supported by fewer than `min_documents_for_class` acts get
     status `candidate` (kept, flagged) unless promoted by a decision.
     `links` (scripts/link_concepts.py, via load_concept_links) adds Wikidata /
-    EuroVoc links; gazetteer identifiers are never overwritten."""
+    EuroVoc links; gazetteer identifiers are never overwritten.
+    `chunk_reviews` (load_chunk_reviews) says why each unapproved chunk is out;
+    `layers`: 'split' (core = elements with approved support, see
+    utils/review_layers.py) or 'all' (everything in the core, as before).
+    The output holds both layers, each element with its `review_status`."""
     curation = curation or []
     links = links or {}
     vocab = load_vocabulary(vocabulary_path)
@@ -464,6 +485,7 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
         "example_instances": examples,
     }
 
+    events.extend(assign_review_status(refined, chunk_reviews, curation, layers))
     consistency = check_consistency(refined)
     if linker:
         linker.save()
@@ -480,6 +502,7 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                    "candidate_classes": sum(1 for c in classes if c.get("status") == "candidate"),
                    "relationships": len(relationships),
                    **{k: len(v) for k, v in rights_model.items()}},
+        "layers": {"mode": layers, **layer_counts(refined)},
     }
     return refined, report
 

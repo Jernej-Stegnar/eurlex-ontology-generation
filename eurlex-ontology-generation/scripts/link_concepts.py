@@ -42,6 +42,7 @@ from eurlex_ontology_generation.utils.concept_linking import (  # noqa: E402
 )
 from eurlex_ontology_generation.utils.entity_linking import WikidataLinker  # noqa: E402
 from eurlex_ontology_generation.utils.llm_client import llm_chat  # noqa: E402
+from eurlex_ontology_generation.utils.review_layers import combine_layers  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -167,6 +168,10 @@ def relik_spans(cfg: dict, texts: dict[str, str], names_of: dict[str, list[str]]
 def cmd_link(cfg: dict, args) -> None:  # noqa: PLR0912, PLR0915
     refined_path = ROOT / (args.refined or cfg["refined_path"])
     refined = json.loads(refined_path.read_text(encoding="utf-8"))
+    # the concepts of the unreviewed layer are linked too (the links wait there with them)
+    unreviewed_path = ROOT / cfg.get("unreviewed_path", "data/07_model_output/eurlex_odrl_ontology_unreviewed.json")
+    if not args.refined and unreviewed_path.exists():
+        refined = combine_layers(refined, json.loads(unreviewed_path.read_text(encoding="utf-8")))
     texts = chunk_texts(cfg.get("chunk_text_files") or [])
     names_of: dict[str, list[str]] = {}      # chunk -> concept names (and variants) found in it
     for e in refined.get("classes", []) + refined.get("individuals", []):

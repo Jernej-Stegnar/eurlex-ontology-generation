@@ -177,6 +177,7 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
             return
         classes[canonical] = {"description": ""}
         class_chunks[canonical] += 1
+        class_approved[canonical] += int(ctx["approved"])
         class_docs[canonical].add(ctx["celex"])
         class_sources[canonical] |= _sources({}, ctx["celex"])
         defined[canonical] = code
@@ -232,7 +233,7 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
         source_celex.add(celex)
         row_approved = _is_true(row.get("approved", False))
         row_events: list[dict] = []
-        ctx.update(source_id=source_id, celex=celex, events=row_events)
+        ctx.update(source_id=source_id, celex=celex, events=row_events, approved=row_approved)
 
         def drop(code: str, detail: str, target: str, before: Any = None) -> None:
             dropped[code] += 1
@@ -324,9 +325,10 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
             entry = relationships.setdefault(
                 (src, relation, tgt),
                 {"source": src, "relation": relation, "target": tgt,
-                 "description": rel.get("description", "") or "", "support": 0},
+                 "description": rel.get("description", "") or "", "support": 0, "approved_support": 0},
             )
             entry["support"] += _support(rel)[0]
+            entry["approved_support"] += _approved_support(rel, row_approved, _support(rel)[0])
 
         # 1c: Process rights model
         rm = onto.get("rights_model")
@@ -430,11 +432,13 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
             key = group_key("class", str(pat["pattern_name"]))      # EGF_Mobilization_Pattern == EGF_Mobilisation_Pattern
             entry = patterns.setdefault(key, {"pattern_name": pat["pattern_name"],
                                               "description": pat.get("description", "") or "",
-                                              "entities_involved": [], "support": 0})
+                                              "entities_involved": [], "support": 0,
+                                              "approved_support": 0})
             for e in ents:
                 if e not in entry["entities_involved"] and len(entry["entities_involved"]) < MAX_PATTERN_ENTITIES:
                     entry["entities_involved"].append(e)
             entry["support"] += _support(pat)[0]
+            entry["approved_support"] += _approved_support(pat, row_approved, _support(pat)[0])
 
         # 1e: Process example instances
         for inst in _dicts(onto.get("example_instances")):
@@ -447,7 +451,12 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
             if why:
                 drop("example_dropped", why, f"example_instances[{inst.get('entity')}: {value}]")
                 continue
-            examples.setdefault((entity, value.strip()), {**inst, "entity": entity})
+            ex = examples.setdefault((entity, value.strip()),
+                                     {**inst, "entity": entity, "support": {"chunks": 0, "approved_chunks": 0}})
+            chunks = _support(inst)[0]
+            ex["support"] = {"chunks": ex["support"]["chunks"] + chunks,
+                             "approved_chunks": ex["support"]["approved_chunks"]
+                             + _approved_support(inst, row_approved, chunks)}
 
         events.extend(stamp(row_events, stage="merge", chunk_id=source_id, celex=celex))
 
@@ -525,7 +534,7 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
                                         target=f"relationships[{r['source']} {r['relation']} {r['target']}]")],
                                 stage="merge")[0])
             continue
-        final_relationships.append(r)
+        final_relationships.append(_with_support(r))
 
     n_sources = carried_sources or len(source_ids)
     n_docs = carried_docs or len(source_celex)
@@ -554,7 +563,7 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
         "classes": final_classes,
         "relationships": final_relationships,
         "rights_model": {k: [_public(r, k) for r in rules[k].values()] for k in RULE_KINDS},
-        "legal_patterns": list(patterns.values()),
+        "legal_patterns": [_with_support(p) for p in patterns.values()],
         "example_instances": final_examples,
     }
 
@@ -642,6 +651,13 @@ def check_coverage(coverage: dict, fail_on_silent_loss: bool) -> None:
         names = ", ".join(e["name"] for e in lost[:10])
         raise ValueError(f"Merge {coverage.get('source_label')}: {len(lost)} concept(s) lost without a "
                          f"reason: {names}. Set fail_on_silent_loss: false to only report them.")
+
+
+# Relationships and patterns: support as {chunks, approved_chunks}, like classes and rules
+def _with_support(entry: dict) -> dict:
+    out = {k: v for k, v in entry.items() if k != "approved_support"}
+    out["support"] = {"chunks": entry["support"], "approved_chunks": entry.get("approved_support", 0)}
+    return out
 
 
 # Format an internal rule entry into a standardized public JSON representation
