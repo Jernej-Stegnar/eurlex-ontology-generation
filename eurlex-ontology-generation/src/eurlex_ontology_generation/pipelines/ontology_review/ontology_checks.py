@@ -14,6 +14,7 @@ from ...utils.entity_linking import load_gazetteer
 from ...utils.eurlex_structure import NON_BINDING, section_of
 from ...utils.ontology_cleanup import action_ungrounded_reason, example_problem, party_far_from_action, rule_key
 from ...utils.ontology_normalize import type_entity
+from ...utils.rule_checks import class_issues, rule_issues
 from ...utils.vocabulary import OTHER_ACTION, load_vocabulary, split_identifier
 
 # Keep this list aligned with the convention used in the ontology-generation prompt (see the system prompt of the judge)
@@ -55,6 +56,33 @@ ODRL_CODES = {
 }
 # Uncovered deontic sentences reported per chunk (one finding each).
 MAX_MODAL_FINDINGS = 8
+
+# Checks of a rule against its own quoted sentence (utils/rule_checks.py): what the
+# repair step (utils/rule_repair.py) could not fix. Severity per code; codes not
+# listed are not reported here (asset_is_party is rule_slot_type already).
+SENTENCE_CHECK_SEVERITY = {
+    "modal_mismatch": "warning",
+    "entity_not_in_quote": "warning",
+    "operator_mismatch": "warning",
+    "party_is_asset": "warning",
+    "passive_agent": "warning",
+    "modal_ambiguous": "info",
+    "no_modal": "info",
+    "quote_header": "info",
+    "quote_not_in_text": "info",
+    "quote_fragment": "info",
+}
+SENTENCE_CHECK_FIX = {
+    "modal_mismatch": "Move the rule to the list its modal verb states (shall: duties, may: permissions, "
+                      "shall not: prohibitions).",
+    "entity_not_in_quote": "Use as party / asset the entities named in the rule's sentence, or quote the "
+                           "sentence that names them.",
+    "operator_mismatch": "Use the operator the wording states (by / not later than: lteq; from / not "
+                         "earlier than: gteq).",
+    "party_is_asset": "Party and asset are the same entity: the party is who acts, the asset what the "
+                      "action applies to.",
+    "passive_agent": "In 'shall be V-ed by X' the party is X.",
+}
 
 # Severity 'info' findings are reported (and feed the metrics) but never
 # affect scores or approval: they describe vocabulary drift that the
@@ -255,7 +283,7 @@ def run_deterministic_checks(
     # 1. Rules the text states but the ontology misses (utils/deontic.py).
     #    Recitals and the preamble do not bind: an empty rights model is right there.
     section = section_of(text)
-    rules = [r for _, r in _iter_rules(onto)]
+    rules = list(_iter_rules(onto))         # (kind, rule): a rule covers sentences of its kind
     modal = modal_sentences(text) if section not in NON_BINDING else []
     missing = [s for s in modal if not covered(s, rules)]
     if not rules and section not in NON_BINDING:
@@ -515,6 +543,11 @@ def run_deterministic_checks(
                 )
             )
 
+    # 10. Rules and classes against their own sentence (utils/rule_checks.py). Recitals
+    #     have rule_from_recital instead; elements without a located source are skipped.
+    if section not in NON_BINDING:
+        findings += _sentence_findings(onto, text)
+
     # Remove exact duplicates, keep order
     seen = set()
     unique = []
@@ -525,6 +558,32 @@ def run_deterministic_checks(
             unique.append(finding)
 
     return onto, unique
+
+
+def _sentence_findings(onto: dict, text: str) -> list[dict]:
+    out = []
+    for kind, rule in _iter_rules(onto):
+        src = rule.get("source") if isinstance(rule.get("source"), dict) else {}
+        if src.get("match") in (None, "none"):
+            continue
+        label = rule.get("action_label") or rule.get("action")
+        for issue in rule_issues(kind, rule, {src.get("chunk_id"): text}):
+            severity = SENTENCE_CHECK_SEVERITY.get(issue["code"])
+            if severity:
+                out.append(_finding(
+                    issue["code"], severity,
+                    f"{kind}: rule '{label}': {issue['detail']} (sentence: \"{src.get('quote', '')[:200]}\")",
+                    SENTENCE_CHECK_FIX.get(issue["code"], ""),
+                    data={"rule_kind": kind, "action_label": label, "detail": issue["detail"]}))
+    for cls in _dicts(onto.get("classes")):
+        src = cls.get("source") if isinstance(cls.get("source"), dict) else {}
+        if src.get("match") in (None, "none"):
+            continue
+        if any(i["code"] == "entity_not_in_quote" for i in class_issues(cls, {src.get("chunk_id"): text})):
+            out.append(_finding("class_not_in_quote", "info",
+                                f"class '{cls.get('name')}' is not named in its sentence: \"{src.get('quote', '')[:200]}\"",
+                                "Quote the sentence that names the class."))
+    return out
 
 
 # Render findings for the judge prompt

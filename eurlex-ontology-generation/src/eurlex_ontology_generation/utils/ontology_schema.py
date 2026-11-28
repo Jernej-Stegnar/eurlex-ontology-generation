@@ -26,7 +26,7 @@ Unit = Annotated[str, StringConstraints(max_length=30)]
 
 # Verbatim span the element rests on; code locates it in the chunk and turns it
 # into a `source` with act offsets (utils/provenance.py). Capped like a description.
-EVIDENCE_HELP = "The words of the fragment this comes from, copied verbatim (one sentence or less)."
+EVIDENCE_HELP = "The sentence of the fragment this comes from, copied verbatim."
 
 
 def _lit(values) -> object:
@@ -62,7 +62,7 @@ def build_ontology_model(vocabulary_path: str | None = None) -> type[BaseModel]:
         is_a=(_lit(vocab.upper_names), Field(description="Upper-ontology parent.")),
         kind=(_lit(KINDS), Field(description="'individual' for one named thing (a country, an institution, a named fund); 'class' for a kind of thing.")),
         description=(Text, ...),
-        evidence=(Text, Field("", description=EVIDENCE_HELP)),
+        evidence=(Quote, Field("", description=EVIDENCE_HELP)),
     )
     Relationship = create_model(
         "Relationship",
@@ -86,7 +86,7 @@ def build_ontology_model(vocabulary_path: str | None = None) -> type[BaseModel]:
         asset=(Name, Field("", description="Class or individual name the action applies to.")),
         provision=(_lit(PROVISIONS), Field("article", description="Where the rule is stated. Recitals are not binding.")),
         constraints=(list[Constraint], Field(default_factory=list, max_length=6)),
-        evidence=(Text, Field("", description=EVIDENCE_HELP)),
+        evidence=(Quote, Field("", description=EVIDENCE_HELP)),
     )
     Rule = create_model("Rule", **rule_fields)
     RightsModel = create_model(

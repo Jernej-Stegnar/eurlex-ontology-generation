@@ -11,6 +11,7 @@ from ...utils.ontology_schema import build_ontology_model
 from ...utils.persist import append_dedup_csv, persist_removed_items
 from ...utils.provenance import attach_provenance, strip_provenance
 from ...utils.repair import build_repairer
+from ...utils.rule_repair import repair_rules
 from ..ontology_review.ontology_checks import revision_brief
 from ...utils.vocabulary import load_vocabulary, render_prompt
 
@@ -171,9 +172,11 @@ def revise_ontologies(
             """Locate the sources again (the revision may have moved or added elements)
             and store every event of this row, stamped with stage and round."""
             if isinstance(ontology, dict):
-                events += attach_provenance(
-                    ontology, row["text"], celex=row["CELEX"], chunk_id=row["chunk_id"],
-                    segments=json.loads(segments_json) if segments_json else None)
+                located = {"celex": row["CELEX"], "chunk_id": row["chunk_id"],
+                           "segments": json.loads(segments_json) if segments_json else None}
+                events += attach_provenance(ontology, row["text"], **located)
+                # rules and classes that contradict their own sentence (utils/rule_repair.py)
+                events += repair_rules(ontology, row["text"], **located)
             return json.dumps(stamp(events, stage="revision", round=revision_round,
                                     chunk_id=row["chunk_id"], celex=row["CELEX"]),
                               ensure_ascii=False)

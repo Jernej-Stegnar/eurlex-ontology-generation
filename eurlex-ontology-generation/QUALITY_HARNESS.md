@@ -34,8 +34,11 @@ whitespace/quote/case-normalised, then fuzzy: the sentence sharing most words)
 or, without a usable quote, infers the sentence from the element's own words.
 Each class, rule and constraint gets a `source`: CELEX, chunk_id, section,
 article, paragraph or recital, chunk offsets, act offsets (through the chunk
-`segments`), the quoted span and `match` (exact / normalized / fuzzy / inferred
-/ none). A quote not found in the text is logged as `evidence_unverified`.
+`segments`), the quote and `match` (exact / normalized / fuzzy / inferred /
+relocated / none). The quote is always the full sentence the span lies in (list
+points stay with the sentence that introduces them); the LLM's own words, when
+shorter, are kept in `fragment`. A quote found only in the `§` header line does not
+count. A quote not found in the text is logged as `evidence_unverified`.
 Merge and refinement turn `source` into `provenance`, a list of up to 10 such
 items per element. The Turtle links every class, individual, rule and
 constraint with `prov:wasDerivedFrom` to `eo:TextEvidence` nodes carrying
@@ -222,7 +225,9 @@ refined ontology; the refinement applies the links file
 ### 0h. Checks of an element against its own sentence
 
 `utils/rule_checks.py` compares every rule and concept with the sentence it rests on. The functions
-are pure: they report issues and change nothing. `scripts/batch_report.py` runs them offline.
+are pure: they report issues and change nothing. `utils/rule_repair.py` fixes what the sentence
+allows, right after the provenance step of generation and revision; the review reports what is
+left; `scripts/batch_report.py` counts both.
 
 | Code | Meaning |
 |---|---|
@@ -235,7 +240,24 @@ are pure: they report issues and change nothing. `scripts/batch_report.py` runs 
 
 A sentence ends at the full stop, so the points of a list stay with their introduction. When a
 sentence has several modals, the one in front of the verb of the action counts. An element with
-several quotes has an issue only if all of its quotes have it.
+several quotes has an issue only if all of its quotes have it. A name counts as present if an alias
+is in the sentence, or its head word (the last content word) and at least half of its content words;
+a pronoun subject ("it shall") names the party of the sentence before.
+
+**Repair** (events with actor `normalizer`, before and after):
+
+| Event | When |
+|---|---|
+| `rule_kind_corrected` | the modal states another kind: the rule moves to that list (`rule_duplicate_removed` if it is already there). Not in recitals: a duty there is removed by `rule_from_recital` |
+| `constraint_operator_corrected` | the operator of a time constraint contradicts the wording; a prohibition takes the complement ("shall not ... earlier than 3 months": `lt`) |
+| `evidence_relocated` | the sentence lacks the action's verb or the asset (a class: its name) and exactly one other sentence has the verb and every name (`match: relocated`). An agentless passive keeps its sentence |
+| `rule_party_corrected`, `rule_slots_swapped` | "shall be V-ed by X": X (a Party of the chunk or of the gazetteer) becomes the party, or swaps with the asset |
+
+**Review.** What the repair could not fix becomes a finding of `ontology_checks.py` (not in
+recitals): `modal_mismatch`, `entity_not_in_quote`, `operator_mismatch`, `party_is_asset`,
+`passive_agent` are warnings, the first three also `blocking_codes`; `modal_ambiguous`, `no_modal`,
+the `quote_*` codes and `class_not_in_quote` are info. A rule covers a deontic sentence only if it is
+of a kind the full sentence states (`modal_without_rule`, rules pass).
 
 The report has four more sections: `layers` (rules and concepts supported by at least one approved
 chunk, or by none, and what stopped each unapproved chunk), `checks` (refined ontology),

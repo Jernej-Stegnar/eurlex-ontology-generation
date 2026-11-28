@@ -57,7 +57,7 @@ def run_rules_pass(onto: dict, chunk_text: str, config: dict, *, llm_backend: di
     if section not in config.get("sections", ["article"]):
         return []
     rm = onto.setdefault("rights_model", {})
-    existing = [r for k in RULE_KINDS for r in rm.get(k) or [] if isinstance(r, dict)]
+    existing = [(k, r) for k in RULE_KINDS for r in rm.get(k) or [] if isinstance(r, dict)]
     sentences = [s for s in modal_sentences(chunk_text) if not covered(s, existing)]
     sentences = sentences[: int(config.get("max_sentences", 12))]
     if not sentences:
@@ -76,7 +76,7 @@ def run_rules_pass(onto: dict, chunk_text: str, config: dict, *, llm_backend: di
     vocab = load_vocabulary(vocabulary_path)
     gazetteer = load_gazetteer(None, vocabulary_path)
     defined = {c.get("name") for c in onto.get("classes") or [] if isinstance(c, dict)}
-    keys = {_key(r) for r in existing}
+    keys = {_key(r) for _, r in existing}
     provision = PROVISION_OF_SECTION.get(section, "article")
     for kind in RULE_KINDS:
         for raw in answer.get(kind) or []:

@@ -12,14 +12,17 @@ Sentences that only state formal provisions (entry into force, application
 date, addressees, "shall be binding in its entirety", definitions "shall mean")
 are skipped: they bind nobody to an action.
 
-Used by the review check `modal_without_rule` (a rule the generator missed) and
-by the optional rules-only generation pass (ontology_generation).
+Used by the review check `modal_without_rule` (a rule the generator missed),
+by the optional rules-only generation pass (ontology_generation) and by the
+checks of a rule against its own sentence (utils/rule_checks.py, `modal_cues`).
+A rule covers a sentence only if it is of a kind the sentence states: a duty
+does not cover a "may" sentence.
 """
 from __future__ import annotations
 
 import re
 
-from .provenance import sentence_spans
+from .provenance import full_sentence_spans, sentence_spans
 
 KIND_OF_CUE = (
     ("prohibitions", re.compile(
@@ -65,16 +68,37 @@ def classify(sentence: str) -> tuple[str, str] | None:
     return None
 
 
+def modal_cues(sentence: str) -> list[tuple[int, str, str]]:
+    """(position, rule kind, cue) of every modal of the sentence. Formal clauses
+    ("shall enter into force") and the month of May are not modals."""
+    s = FORMAL.sub(lambda m: " " * len(m.group(0)), sentence)
+    cues: list[tuple[int, str, str]] = []
+    taken: list[tuple[int, int]] = []
+    for kind, pattern in KIND_OF_CUE:
+        for m in pattern.finditer(s):
+            month = m.group(0) == "May" and (re.search(r"\d\s$", s[:m.start()]) or re.match(r"\s\d{4}", s[m.end():]))
+            if month or any(m.start() < e and m.end() > b for b, e in taken):
+                continue
+            taken.append((m.start(), m.end()))
+            cues.append((m.start(), kind, m.group(0).lower()))
+    return sorted(cues)
+
+
 def _verb_stem(rule: dict) -> str | None:
     words = [w for w in re.split(r"[_\W]+", str(rule.get("action_label") or rule.get("action") or "").lower())
              if w]
     return words[0][: max(4, len(words[0]) - 2)] if words and len(words[0]) >= 3 else None  # noqa: PLR2004
 
 
-def covered(sentence: dict, rules: list[dict]) -> bool:
+def covered(sentence: dict, rules: list) -> bool:
     """A rule rests on this sentence: its located source overlaps it, or (rules without
-    a source) its verb occurs in it."""
-    for r in rules:
+    a source) its verb occurs in it. `rules` are rule dicts or (kind, rule) pairs; with
+    the kind, the rule must be of a kind the sentence states (`kinds`, else `kind`)."""
+    kinds = set(sentence.get("kinds") or [sentence.get("kind")])
+    for item in rules:
+        kind, r = item if isinstance(item, tuple) else (None, item)
+        if kind is not None and None not in kinds and kind not in kinds:
+            continue
         src = r.get("source") if isinstance(r.get("source"), dict) else {}
         a, b = src.get("chunk_start"), src.get("chunk_end")
         if isinstance(a, int) and isinstance(b, int):
@@ -88,14 +112,20 @@ def covered(sentence: dict, rules: list[dict]) -> bool:
 
 
 def modal_sentences(text: str) -> list[dict]:
-    """Deontic sentences of `text`: {start, end, sentence, kind, cue}."""
+    """Deontic sentences of `text`: {start, end, sentence, kind, cue, kinds}. `kinds`: the
+    rule kinds of every modal of the full sentence, so that a list point ("(e) ensuring
+    that the Union is entitled to ...") is covered by the duty of the sentence that
+    introduces it ("The Loan Agreement shall contain provisions: ...")."""
     out = []
+    full = full_sentence_spans(text or "")
     for a, b in sentence_spans(text or ""):
         sentence = text[a:b]
         if sentence.rstrip().endswith(":") and len(sentence) < MIN_LEAD_IN_CHARS:
             continue
         hit = classify(sentence)
         if hit:
+            whole = next((text[s:e] for s, e in full if s <= a and b <= e), sentence)
+            kinds = sorted({k for _, k, _ in modal_cues(whole)} | {hit[0]})
             out.append({"start": a, "end": b, "sentence": sentence[:MAX_SENTENCE_CHARS],
-                        "kind": hit[0], "cue": hit[1]})
+                        "kind": hit[0], "cue": hit[1], "kinds": kinds})
     return out

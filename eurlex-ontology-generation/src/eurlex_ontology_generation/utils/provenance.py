@@ -16,6 +16,12 @@ Every class, rule and constraint gets a `source`:
               (name, action label, party, constraint value)
   none        nothing in the chunk supports the element
 
+`quote` is always the full sentence the span lies in (up to the full stop; the
+points of a list stay with the sentence that introduces them), so a person and
+the checks of utils/rule_checks.py read the whole statement. When the LLM quoted
+less, its words are kept in `fragment`. A quote found only in the '§' header line
+of the chunk does not count: the header names the section, it states nothing.
+
 Merged ontologies replace `source` with `provenance`, a list of such items
 (without the chunk offsets), one per chunk the element was extracted from.
 
@@ -34,6 +40,8 @@ from .eurlex_structure import HEADER_MARK, chunk_to_act_offset, section_of
 
 RULE_KINDS = ("permissions", "prohibitions", "duties")
 FUZZY_MIN_OVERLAP = 0.6
+# a quote longer than this stays the span that was found (a preamble has no full stop)
+MAX_QUOTE_CHARS = 1500
 _WORD = re.compile(r"[a-z0-9]+")
 _SENT = re.compile(r"(?<=[.;:])\s+(?=[A-Z(‘'\"0-9])")
 _PLAIN_QUOTES = {"’": "'", "‘": "'", "“": '"', "”": '"'}
@@ -60,6 +68,32 @@ def sentence_spans(text: str) -> list[tuple[int, int]]:
         if trail > lead:
             spans.append((a + lead, a + trail))
     return spans
+
+
+def full_sentence_spans(text: str) -> list[tuple[int, int]]:
+    """Sentences up to the full stop: list points stay with the sentence that introduces
+    them ("... shall: (a) ...; (b) ..."); bare numbering ("2.") is not a sentence."""
+    out: list[tuple[int, int]] = []
+    open_sentence = False
+    for a, b in sentence_spans(text or ""):
+        if re.fullmatch(r"(?:Article\s*\d+[a-z]?\s*)?(?:\d{1,2}\.)?", text[a:b].strip()):
+            continue
+        if open_sentence:
+            out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+        open_sentence = text[a:b].rstrip().endswith((";", ":"))
+    return out
+
+
+def sentence_span(text: str, a: int, b: int) -> tuple[int, int]:
+    """The full sentence(s) around the span [a, b); the span itself if they are longer
+    than MAX_QUOTE_CHARS or the span is outside the sentences (header line)."""
+    spans = [s for s in full_sentence_spans(text) if s[0] < b and s[1] > a]
+    if not spans:
+        return a, b
+    start, end = min(spans[0][0], a), max(spans[-1][1], b)
+    return (start, end) if end - start <= MAX_QUOTE_CHARS else (a, b)
 
 
 def _words(s: Any) -> list[str]:
@@ -183,9 +217,12 @@ def make_source(text: str, span: tuple[int, int] | None, match: str, *, celex: s
     if span is None:
         src.update(match="none", section=unit_at(text, 0)["section"] if text else None)
         return src
-    a, b = span
-    src.update(unit_at(text, a))
-    src.update(chunk_start=a, chunk_end=b, quote=text[a:b][:600], match=match)
+    a, b = sentence_span(text, *span)
+    src.update(unit_at(text, span[0]))
+    src.update(chunk_start=a, chunk_end=b, quote=text[a:b], match=match)
+    fragment = text[span[0]:span[1]].strip()
+    if (a, b) != tuple(span) and fragment:
+        src["fragment"] = fragment       # what the LLM (or the constraint value) pointed at
     if segments:
         start = chunk_to_act_offset(a, segments)
         end = chunk_to_act_offset(b - 1, segments)
@@ -197,8 +234,8 @@ def make_source(text: str, span: tuple[int, int] | None, match: str, *, celex: s
 def _find(evidence: Any, terms: list[Any], text: str,
           within: tuple[int, int] | None = None) -> tuple[tuple[int, int] | None, str]:
     hit = locate_quote(evidence, text)
-    if hit:
-        return (hit[0], hit[1]), hit[2]
+    if hit and hit[1] > _body_start(text):     # a quote of the '§' header line does not count
+        return (max(hit[0], _body_start(text)), hit[1]), hit[2]
     span = infer_span(terms, text, within)
     return (span, "inferred") if span else (None, "none")
 
@@ -300,7 +337,7 @@ def source_to_evidence(src: Any) -> dict | None:
     if not isinstance(src, dict) or src.get("match") in (None, "none"):
         return None
     keep = ("celex", "chunk_id", "section", "article", "paragraph", "recital", "start", "end",
-            "quote", "match")
+            "quote", "fragment", "match")
     return {k: src[k] for k in keep if src.get(k) is not None}
 
 

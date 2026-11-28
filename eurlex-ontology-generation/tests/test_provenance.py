@@ -100,7 +100,9 @@ def test_every_element_gets_a_source_with_act_offsets():
                 onto["classes"][0]["source"]):
         assert ACT[src["start"]:src["end"]] == src["quote"]
         assert src["celex"] == "32016D9999" and src["chunk_id"] == "32016D9999_2"
-    assert duty["constraints"][0]["source"]["quote"] == "30 June 2017"
+    # the quote is the whole sentence; the value the constraint rests on is the fragment
+    assert duty["constraints"][0]["source"]["quote"] == "The Commission shall submit an annual report to the European Parliament by 30 June 2017."
+    assert duty["constraints"][0]["source"]["fragment"] == "30 June 2017"
     assert onto["classes"][1]["source"]["match"] == "inferred"      # no quote: found by its words
     assert events == []
 
@@ -124,7 +126,9 @@ def test_normalisation_keeps_provenance_and_logs_before_after():
     out, changes = normalize_chunk_ontology(json.loads(json.dumps(onto)), source_text=ART["chunk_text"])
     duty = out["rights_model"]["duties"][0]
     assert duty["evidence"].startswith("The Commission") and duty["source"]["match"] == "exact"
-    assert duty["constraints"][0]["source"]["quote"] == "30 June 2017"
+    # the quote is the whole sentence; the value the constraint rests on is the fragment
+    assert duty["constraints"][0]["source"]["quote"] == "The Commission shall submit an annual report to the European Parliament by 30 June 2017."
+    assert duty["constraints"][0]["source"]["fragment"] == "30 June 2017"
     assert all(e["actor"] == "normalizer" for e in changes)
     defined = [e for e in changes if e["code"] == "undefined_entity_defined"]
     assert defined and defined[0]["after"]["name"] == "Member_States"
@@ -189,7 +193,8 @@ def test_merge_and_refinement_carry_provenance_to_the_turtle():
     merged = _merged_from_chunks()
     duty = merged["rights_model"]["duties"][0]
     assert duty["provenance"][0]["chunk_id"] == "32016D9999_2"
-    assert duty["constraints"][0]["provenance"][0]["quote"] == "30 June 2017"
+    assert duty["constraints"][0]["provenance"][0]["quote"] == "The Commission shall submit an annual report to the European Parliament by 30 June 2017."
+    assert duty["constraints"][0]["provenance"][0]["fragment"] == "30 June 2017"
 
     refined, _ = refine_ontology(json.loads(json.dumps(merged)))
     r_duty = refined["rights_model"]["duties"][0]
@@ -203,7 +208,7 @@ def test_merge_and_refinement_carry_provenance_to_the_turtle():
     assert evidence and stats["evidence_links"] >= 3  # noqa: PLR2004
     quotes = {str(o) for s in evidence for sel in g.objects(s, OA.hasSelector)
               for o in g.objects(sel, OA.exact)}
-    assert "30 June 2017" in quotes
+    assert "The Commission shall submit an annual report to the European Parliament by 30 June 2017." in quotes
     assert (None, PROV.wasDerivedFrom, None) in g
     assert any(g.objects(None, OA.start))
     assert (None, eo.article, Literal("1")) in g

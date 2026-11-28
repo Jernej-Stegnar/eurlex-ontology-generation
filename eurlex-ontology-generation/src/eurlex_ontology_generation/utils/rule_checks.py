@@ -1,7 +1,9 @@
 """Deterministic checks of an element against the sentence it rests on.
 
 Pure functions: they read a rule or a class and its text, and return issues
-`{"code", "detail"}`; nothing is modified. Used offline by scripts/batch_report.py.
+`{"code", "detail"}`; nothing is modified. utils/rule_repair.py fixes what the
+text allows (after the provenance step of generation and revision); the review
+reports what is left (ontology_checks.py); scripts/batch_report.py counts both.
 
   quote_*               the quote is not a full sentence of the text
       quote_missing       there is no quote
@@ -24,7 +26,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .deontic import DEFINITIONAL, FORMAL, KIND_OF_CUE
+from .deontic import DEFINITIONAL, modal_cues
 from .entity_linking import load_gazetteer
 from .ontology_cleanup import IRREGULAR_VERB_FORMS
 from .ontology_merge_common.entity_resolution import (
@@ -32,7 +34,14 @@ from .ontology_merge_common.entity_resolution import (
     ALIAS_GROUPS,
     group_key,
 )
-from .provenance import _body_start, _stems, evidence_of, locate_quote, sentence_spans
+from .provenance import (
+    _body_start,
+    _stems,
+    evidence_of,
+    full_sentence_spans,
+    locate_quote,
+    sentence_span,
+)
 from .vocabulary import parse_date, split_identifier
 
 QUOTE_CODES = ("quote_missing", "quote_header", "quote_not_in_text", "quote_fragment")
@@ -53,30 +62,14 @@ def _issue(code: str, detail: str) -> dict:
 
 
 # ---------------------------------------------------------------- sentences
-def full_sentence_spans(text: str) -> list[tuple[int, int]]:
-    """Sentences up to the full stop: list points stay with the sentence that introduces
-    them ("... shall: (a) ...; (b) ..."); bare numbering ("2.") is not a sentence."""
-    out: list[tuple[int, int]] = []
-    open_sentence = False
-    for a, b in sentence_spans(text or ""):
-        if re.fullmatch(r"(?:Article\s*\d+[a-z]?\s*)?(?:\d{1,2}\.)?", text[a:b].strip()):
-            continue
-        if open_sentence:
-            out[-1] = (out[-1][0], b)
-        else:
-            out.append((a, b))
-        open_sentence = text[a:b].rstrip().endswith((";", ":"))
-    return out
-
-
 def sentence_of(quote: Any, text: str | None) -> str:
     """The full sentence(s) of `text` the quote lies in; the quote itself if not found."""
     q = str(quote or "")
     hit = locate_quote(q, text) if text else None
     if not hit or not text:
         return q
-    spans = [(a, b) for a, b in full_sentence_spans(text) if a < hit[1] and b > hit[0]]
-    return text[spans[0][0]:spans[-1][1]] if spans else q
+    a, b = sentence_span(text, hit[0], hit[1])
+    return text[a:b]
 
 
 def quote_issue(quote: Any, text: str | None = None) -> dict | None:  # noqa: PLR0911
@@ -119,8 +112,18 @@ def _surface_forms(name: str) -> list[str]:
     return [" ".join(re.split(r"[_\s]+", f)) for f in forms]
 
 
+def _ordered_stems(name: str) -> list[str]:
+    seen: list[str] = []
+    for w in split_identifier(name):
+        for s in _stems(w):
+            if s not in seen:
+                seen.append(s)
+    return seen
+
+
 def name_in_quote(name: Any, quote: Any) -> bool:
-    """The entity is named in the quote: by a known alias, or by at least half of the
+    """The entity is named in the quote: by a known alias, or by its head word (the last
+    content word: 'understanding' of MemorandumOfUnderstanding) and at least half of the
     content words of its name (compared on their stem)."""
     name, q = str(name or ""), str(quote or "").replace("’", "'")
     if not name or not q:
@@ -129,31 +132,15 @@ def name_in_quote(name: Any, quote: Any) -> bool:
         flags = 0 if form.isupper() else re.I
         if re.search(rf"(?<!\w){re.escape(form)}(?!\w)", q, flags):
             return True
-    stems = _stems(" ".join(split_identifier(name)))     # "EUParliament" -> "eu parliament"
+    stems = _ordered_stems(name)     # "EUParliament" -> [parliament]
     if not stems:    # acronyms and very short names: the name itself, same case
         return re.search(rf"(?<!\w){re.escape(name.replace('_', ' '))}(?!\w)", q) is not None
     low = q.lower()
-    found = sum(1 for s in stems if re.search(rf"\b{re.escape(s)}", low))
-    return found / len(stems) >= MIN_NAME_SHARE
+    found = [s for s in stems if re.search(rf"\b{re.escape(s)}", low)]
+    return stems[-1] in found and len(found) / len(stems) >= MIN_NAME_SHARE
 
 
 # ------------------------------------------------------------------- modals
-def modal_cues(sentence: str) -> list[tuple[int, str, str]]:
-    """(position, rule kind, cue) of every modal of the sentence. Formal clauses
-    ("shall enter into force") and the month of May are not modals."""
-    s = FORMAL.sub(lambda m: " " * len(m.group(0)), sentence)
-    cues: list[tuple[int, str, str]] = []
-    taken: list[tuple[int, int]] = []
-    for kind, pattern in KIND_OF_CUE:
-        for m in pattern.finditer(s):
-            month = m.group(0) == "May" and (re.search(r"\d\s$", s[:m.start()]) or re.match(r"\s\d{4}", s[m.end():]))
-            if month or any(m.start() < e and m.end() > b for b, e in taken):
-                continue
-            taken.append((m.start(), m.end()))
-            cues.append((m.start(), kind, m.group(0).lower()))
-    return sorted(cues)
-
-
 def _verb_pattern(rule: dict) -> re.Pattern | None:
     words = [w for w in re.split(r"[_\W]+", str(rule.get("action_label") or rule.get("action") or "").lower()) if w]
     if not words:
@@ -230,22 +217,29 @@ def expected_operator(value: Any, sentence: str) -> tuple[str | None, str]:
     return (best[2], best[3]) if best else (None, "")
 
 
+def operator_fix(kind: str, constraint: dict, sentence: str) -> tuple[str, str] | None:
+    """(operator the wording states, cue) when the constraint's operator contradicts it.
+    A prohibition can state the complement: 'shall not take place earlier than X'
+    forbids the action while < X (operator lt)."""
+    if not isinstance(constraint, dict) or constraint.get("left_operand") not in TIME_OPERANDS:
+        return None
+    expected, cue = expected_operator(constraint.get("right_operand"), sentence)
+    if expected is None:
+        return None
+    allowed, fix = [expected, {"lteq": "lt", "gteq": "gt"}[expected]], expected
+    if kind == "prohibitions" and re.match(r"(?:no|not)\b", cue):
+        allowed = fix = {"gteq": ["lt", "lteq"], "lteq": ["gt", "gteq"]}[expected]
+        fix = allowed[0]
+    return None if constraint.get("operator") in allowed else (fix, cue)
+
+
 def operator_issues(kind: str, rule: dict, sentence: str) -> list[dict]:
-    """Operators of time constraints against the wording. A prohibition can state the
-    complement: 'shall not take place earlier than X' forbids the action while < X."""
-    complement = {"gteq": {"lt", "lteq"}, "lteq": {"gt", "gteq"}}
+    """Operators of time constraints against the wording (operator_fix)."""
     out = []
     for c in rule.get("constraints") or []:
-        if not isinstance(c, dict) or c.get("left_operand") not in TIME_OPERANDS:
-            continue
-        expected, cue = expected_operator(c.get("right_operand"), sentence)
-        if expected is None:
-            continue
-        allowed = {expected, {"lteq": "lt", "gteq": "gt"}[expected]}
-        if kind == "prohibitions" and re.match(r"(?:no|not)\b", cue):
-            allowed = complement[expected]
-        if c.get("operator") not in allowed:
-            out.append(_issue("operator_mismatch", f"'{cue} {c.get('right_operand')}' -> {expected}, "
+        fix = operator_fix(kind, c, sentence)
+        if fix:
+            out.append(_issue("operator_mismatch", f"'{fix[1]} {c.get('right_operand')}' -> {fix[0]}, "
                                                    f"recorded {c.get('operator')}"))
     return out
 
@@ -253,6 +247,29 @@ def operator_issues(kind: str, rule: dict, sentence: str) -> list[dict]:
 # -------------------------------------------------------------------- slots
 _PASSIVE_BY = re.compile(
     r"\b(?:shall|must|may)\s+(?:not\s+)?(?:\w+ly\s+)?be\s+(?:\w+ly\s+)?(\w+)\s+by\s+([^,.;:]{2,80})", re.I)
+
+
+_PRONOUN_SUBJECT = re.compile(r"\b(?:it|they)\s+(?:shall|may|must|should)\b", re.I)
+
+
+def party_by_pronoun(party: Any, quote: Any, text: str | None) -> bool:
+    """"In such cases, it shall inform ...": the party is named in the sentence before."""
+    if not text or not _PRONOUN_SUBJECT.search(str(quote or "")):
+        return False
+    hit = locate_quote(quote, text)
+    if not hit:
+        return False
+    before = [s for s in full_sentence_spans(text) if s[1] <= hit[0]]
+    return bool(before) and name_in_quote(party, text[before[-1][0]:before[-1][1]])
+
+
+def passive_agent(rule: dict, sentence: str) -> str | None:
+    """X of "shall be V-ed by X" when that passive states the rule's action, else None."""
+    verb = _verb_pattern(rule)
+    for m in _PASSIVE_BY.finditer(sentence):
+        if len(modal_cues(sentence)) == 1 or (verb and verb.match(m.group(1))):
+            return m.group(2).strip()
+    return None
 
 
 def slot_issues(rule: dict, sentence: str, party_names: set[str] | None = None) -> list[dict]:
@@ -263,12 +280,9 @@ def slot_issues(rule: dict, sentence: str, party_names: set[str] | None = None) 
         out.append(_issue("party_is_asset", str(party)))
     elif asset and party_names and group_key("class", str(asset)) in party_names:
         out.append(_issue("asset_is_party", str(asset)))
-    verb = _verb_pattern(rule)
-    for m in _PASSIVE_BY.finditer(sentence) if party else ():
-        passive_of_action = len(modal_cues(sentence)) == 1 or (verb and verb.match(m.group(1)))
-        if passive_of_action and not name_in_quote(party, m.group(2)):
-            out.append(_issue("passive_agent", f"'{m.group(0)[:80]}', party is {party}"))
-            break
+    agent = passive_agent(rule, sentence) if party else None
+    if agent and not name_in_quote(party, agent):
+        out.append(_issue("passive_agent", f"'... by {agent[:60]}', party is {party}"))
     return out
 
 
@@ -284,7 +298,8 @@ def _rule_issues_on(kind: str, rule: dict, quote: Any, text: str | None,
     else:
         sentence = sentence_of(quote, text)
     for slot in ("party", "asset"):
-        if rule.get(slot) and not name_in_quote(rule[slot], quote):
+        if rule.get(slot) and not name_in_quote(rule[slot], quote) and not (
+                slot == "party" and party_by_pronoun(rule[slot], quote, text)):
             out.append(_issue("entity_not_in_quote", f"{slot} {rule[slot]}"))
     if sentence:
         m_issue = modal_issue(kind, rule, sentence)

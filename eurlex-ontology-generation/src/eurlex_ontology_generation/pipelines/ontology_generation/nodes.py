@@ -17,6 +17,7 @@ from ...utils.ontology_schema import build_ontology_model
 from ...utils.persist import append_dedup_csv, persist_removed_items
 from ...utils.provenance import attach_provenance
 from ...utils.repair import build_repairer
+from ...utils.rule_repair import repair_rules
 from ...utils.vocabulary import render_prompt
 from .rules_pass import run_rules_pass
 
@@ -236,9 +237,11 @@ def generate_partial_ontologies(
         # act offsets and the quoted span (utils/provenance.py)
         provenance_notes = []
         if "error" not in ontology_json:
-            provenance_notes = attach_provenance(
-                ontology_json, chunk_text, celex=row["CELEX"], chunk_id=row["chunk_id"],
-                segments=json.loads(segments_json) if segments_json else None)
+            located = {"celex": row["CELEX"], "chunk_id": row["chunk_id"],
+                       "segments": json.loads(segments_json) if segments_json else None}
+            provenance_notes = attach_provenance(ontology_json, chunk_text, **located)
+            # rules and classes that contradict their own sentence (utils/rule_repair.py)
+            provenance_notes += repair_rules(ontology_json, chunk_text, **located)
         return {
             **base,
             "ontology": json.dumps(ontology_json, ensure_ascii=False),
