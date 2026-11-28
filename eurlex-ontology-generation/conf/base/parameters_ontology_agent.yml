@@ -29,6 +29,12 @@ ontology_agent:
   memory_dir: data/04_feature/agent_memory
   traces_dir: data/04_feature/agent_traces
 
+  # Non-fit tracking (T16): the report_nonfit tool logs provisions the rule schema
+  # cannot hold, one <CELEX>.jsonl per act (same format as nonfit.scan). It never
+  # changes what is submitted. false = the T9 A2 tool set.
+  nonfit_tool: true
+  nonfit_dir: data/04_feature/nonfit_log
+
   candidates_directory: data/04_feature/ontology_candidates
   revisions_directory: data/04_feature/ontology_revisions
   reviews_directory: data/04_feature/ontology_reviews

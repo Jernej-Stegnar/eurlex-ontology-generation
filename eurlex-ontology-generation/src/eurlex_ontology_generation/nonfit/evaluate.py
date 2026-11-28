@@ -101,6 +101,8 @@ def evaluate(records: list[NonFitRecord], gold: pd.DataFrame, chunks: pd.DataFra
             "caught_right_category": any(c in exp for c, _ in hits),
             "caught_by_output": any(d in OUTPUT_DETECTORS for _, d in hits),
             "caught_by_text": any(d == "text_cue" for _, d in hits),
+            "caught_by_tool": any(d == "report_nonfit" for _, d in hits),
+            "caught_by_tool_right_category": any(d == "report_nonfit" and c in exp for c, d in hits),
             "categories": ";".join(sorted({c for c, _ in hits})), "detectors": ";".join(sorted({d for _, d in hits})),
         })
     per_gold = pd.DataFrame(rows)
@@ -124,6 +126,13 @@ def evaluate(records: list[NonFitRecord], gold: pd.DataFrame, chunks: pd.DataFra
         "recall_right_category": pct(per_gold.caught_right_category.sum(), n),
         "recall_output_detectors": pct(per_gold.caught_by_output.sum(), n),
         "recall_text_detector": pct(per_gold.caught_by_text.sum(), n),
+        # the agent's report_nonfit tool (T16 P1): alone, together with the text detector, and what it adds
+        "recall_report_nonfit": pct(per_gold.caught_by_tool.sum(), n),
+        "recall_report_nonfit_right_category": pct(per_gold.caught_by_tool_right_category.sum(), n),
+        "recall_text_or_report_nonfit": pct((per_gold.caught_by_text | per_gold.caught_by_tool).sum(), n),
+        "gap_rows_report_nonfit_only_over_text": int((per_gold.caught_by_tool & ~per_gold.caught_by_text).sum()),
+        "gap_rows_report_nonfit_only_over_all_others": int(
+            (per_gold.caught_by_tool & per_gold.detectors.map(lambda s: s == "report_nonfit")).sum()),
         "per_flag": per_flag,
         "records": len(recs),
         "records_on_gap_rows": int(recs.gold_ids.map(lambda s: any(g and g not in plain_ids for g in s.split(";"))).sum()),
@@ -131,6 +140,17 @@ def evaluate(records: list[NonFitRecord], gold: pd.DataFrame, chunks: pd.DataFra
         "records_on_no_gold_row": int((recs.gold_ids == "").sum()),
         "records_unanchored": int((~recs.anchored).sum()),
     }
+    tool = recs[recs.detector == "report_nonfit"] if len(recs) else recs
+    if len(tool):
+        summary["report_nonfit_records"] = {
+            "records": len(tool),
+            "on_gap_rows": int(tool.gold_ids.map(lambda s: any(g and g not in plain_ids for g in s.split(";"))).sum()),
+            "on_plain_rows_only": int(tool.gold_ids.map(lambda s: bool(s) and all(g in plain_ids for g in s.split(";"))).sum()),
+            "on_no_gold_row": int((tool.gold_ids == "").sum()),
+            "by_category": tool.category.value_counts().to_dict(),
+        }
+        tool_plain = {g for s in tool.gold_ids for g in s.split(";") if g in plain_in}
+        summary["plain_rows_flagged_by_report_nonfit"] = pct(len(tool_plain), len(plain_in))
     return summary, per_gold, recs.drop(columns=["qn"])
 
 

@@ -151,6 +151,51 @@ def test_main_splits_cases_and_hints(tmp_path):
     assert json.loads((tmp_path / "out" / "summary.json").read_text())["nested_min"] == 2
 
 
+def _tool_log(run):
+    recs = [NonFitRecord(run="", CELEX="32099R0001", chunk_id="32099R0001_0", category="nested_condition",
+                         detector="report_nonfit", quote="Operators shall register their vessels.", anchored=True),
+            NonFitRecord(run="", CELEX="32099R0001", chunk_id="32099R0001_9", category="exception",   # not in the run
+                         detector="report_nonfit", quote="Operators shall register their vessels.", anchored=True),
+            NonFitRecord(run="old", CELEX="32099R0001", chunk_id="32099R0001_0", category="sanction",  # recomputed
+                         detector="text_cue", quote="Member States shall lay down the rules on penalties", anchored=True)]
+    write_jsonl(recs, f"{run}/data/04_feature/nonfit_log/32099R0001.jsonl")
+
+
+def test_scan_carries_agent_reports_and_main_can_write_in_place(tmp_path):
+    from eurlex_ontology_generation.nonfit.scan import main
+    run = _run_dir(tmp_path, ONTO)
+    _tool_log(run)
+    recs = scan(run, "t")
+    tool = [r for r in recs if r.detector == "report_nonfit"]
+    assert [(r.chunk_id, r.run) for r in tool] == [("32099R0001_0", "t")]
+    assert not any(r.run == "old" for r in recs)
+    # writing the scan into the run's own log keeps the tool's record exactly once, also when repeated
+    for _ in range(2):
+        assert main([run, "--name", "t", "--out", f"{run}/data/04_feature"]) == 0
+    back = read_jsonl(f"{run}/data/04_feature/nonfit_log/32099R0001.jsonl")
+    assert sum(r.detector == "report_nonfit" for r in back) == 1 and len(back) == len({r.id for r in back})
+
+
+def test_evaluate_reports_what_the_tool_adds_over_the_text_detector(tmp_path):
+    run = _run_dir(tmp_path, ONTO)
+    _tool_log(run)
+    gold = pd.DataFrame([
+        {"gold_id": "g1", "CELEX": "32099R0001", "article": "Art. 1(2)", "rule_type": "permission",
+         "flags": "exception", "quote": "By way of derogation from paragraph 1, Member States may exempt vessels below 12 metres."},
+        {"gold_id": "g3", "CELEX": "32099R0001", "article": "Art. 1(1)", "rule_type": "duty",
+         "flags": "nested_condition", "quote": "Operators shall register their vessels."},
+    ])
+    gold["flag_set"] = gold["flags"].map(lambda s: {s} if s else set())
+    gold["gap"] = gold.flag_set.map(bool) | (gold.rule_type == "none")
+    gold["qn"] = gold.quote.map(norm)
+    summary, per_gold, _ = evaluate(scan(run, "t"), gold, load_run(run))
+    assert summary["recall_text_detector"] == 50.0 and summary["recall_report_nonfit"] == 50.0
+    assert summary["recall_text_or_report_nonfit"] == 100.0
+    assert summary["gap_rows_report_nonfit_only_over_text"] == 1
+    assert summary["recall_report_nonfit_right_category"] == 50.0
+    assert summary["report_nonfit_records"]["records"] == 1 and summary["report_nonfit_records"]["on_gap_rows"] == 1
+
+
 def test_scan_and_evaluate(tmp_path):
     run = _run_dir(tmp_path, ONTO)
     chunks = load_run(run)

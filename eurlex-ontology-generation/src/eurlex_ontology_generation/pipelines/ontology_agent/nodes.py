@@ -76,7 +76,8 @@ def agent_extract_batch(
         seed=agent.get("seed"), max_steps=agent.get("max_steps", 12), max_tokens=agent.get("max_tokens", 8192),
         max_submits=agent.get("max_submits", 3), vocabulary_path=vocabulary_path,
         skills_dir=agent.get("skills_dir"), memory_dir=agent.get("memory_dir"),
-        traces_dir=agent.get("traces_dir"), llm=llm)
+        traces_dir=agent.get("traces_dir"), nonfit_tool=agent.get("nonfit_tool", True),
+        nonfit_dir=agent.get("nonfit_dir"), run_name=agent.get("run_name", "") or "", llm=llm)
 
     acts = load_acts(batch, partition_manifest, batch_id, batch_group_size)
     texts = dict(zip(batch["chunk_id"], batch["chunk_text"]))
@@ -97,6 +98,7 @@ def agent_extract_batch(
                      "cache_hit_tokens": r.cache_hit_tokens, "agent_status": r.status, "agent_steps": r.steps,
                      "agent_submits": r.submits, "agent_tool_calls": r.tool_calls,
                      "agent_unparsable_calls": r.unparsable_calls, "agent_repaired_calls": r.repaired_calls,
+                     "agent_nonfit_reports": r.nonfit_reports, "agent_nonfit_refused": r.nonfit_refused,
                      "skills_loaded": ";".join(r.skills_loaded), "library_hash": r.library_hash,
                      "seconds": r.seconds, "detail": r.detail})
         rev.append({**common, "round": 1, "text": texts[r.chunk_id], "done_reason": r.done_reason,

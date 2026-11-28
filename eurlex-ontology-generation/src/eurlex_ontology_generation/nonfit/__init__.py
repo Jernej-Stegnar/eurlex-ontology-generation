@@ -10,6 +10,7 @@ quote from the chunk, so a human can trace it to the source text.
 Modules:
 - ``record``: the record format, quote anchoring, JSONL I/O.
 - ``detectors``: deterministic, model-agnostic detectors (no LLM calls).
+- ``log``: the per-act log the extraction agent's ``report_nonfit`` tool writes during a run.
 - ``scan``: run the detectors over a run folder and write the log.
 - ``evaluate``: recall of the log against the gap-flagged gold rules.
 """

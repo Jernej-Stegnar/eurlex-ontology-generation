@@ -11,7 +11,8 @@ candidates' if that is missing.
 
 Output: ``<out>/nonfit_log/<CELEX>.jsonl`` (cases with a verbatim quote),
 ``<out>/hints/<CELEX>.jsonl`` (no quote found: naming hints only) and
-``<out>/summary.json``.
+``<out>/summary.json``. Records the agent's ``report_nonfit`` tool wrote into the
+run's own ``data/04_feature/nonfit_log`` are carried into the output unchanged.
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ import pandas as pd
 
 from . import detectors as D
 from .detectors import body_offsets, detect_output, detect_text
-from .record import NonFitRecord, write_jsonl
+from .record import NonFitRecord, read_jsonl, write_jsonl
 
 
 def _load(run: str, d: str) -> pd.DataFrame:
@@ -69,6 +70,19 @@ def load_run(run: str) -> pd.DataFrame:
     return df.sort_values(["CELEX", "n"]).reset_index(drop=True)
 
 
+def agent_reports(run: str, name: str) -> list[NonFitRecord]:
+    """Records the agent's report_nonfit tool wrote during the run (data/04_feature/nonfit_log),
+    so the scan output is the run's complete log. Records of other detectors in those files are
+    left out: scan recomputes them."""
+    out = []
+    for f in sorted(Path(run, "data", "04_feature", "nonfit_log").glob("*.jsonl")):
+        for r in read_jsonl(f):
+            if r.detector == "report_nonfit":
+                r.run = r.run or name
+                out.append(r)
+    return out
+
+
 def scan(run: str, name: str) -> list[NonFitRecord]:
     df = load_run(run)
     out: list[NonFitRecord] = []
@@ -77,6 +91,9 @@ def scan(run: str, name: str) -> list[NonFitRecord]:
         for r in g.itertuples():
             out += detect_output(r.ontology, r.text, run=name, celex=celex, chunk_id=r.chunk_id)
             out += detect_text(r.text, run=name, celex=celex, chunk_id=r.chunk_id, body_from=body[r.chunk_id])
+    # only for chunks that are in the run's outputs (a crashed chunk's reports are dropped)
+    chunks = set(df.chunk_id)
+    out += [r for r in agent_reports(run, name) if r.chunk_id in chunks]
     return out
 
 
