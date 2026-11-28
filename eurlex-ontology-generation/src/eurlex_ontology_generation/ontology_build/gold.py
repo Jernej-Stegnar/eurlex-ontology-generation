@@ -20,16 +20,15 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import re
-import unicodedata
-from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from rdflib import BNode, Graph, Literal, URIRef
-from rdflib.namespace import OWL, RDF, RDFS, SKOS, XSD
+from rdflib.namespace import OWL, RDF, RDFS, XSD
 
+from ..nonfit.record import CATEGORIES as NONFIT_CATEGORIES
+from ..nonfit.record import NonFitRecord, is_anchored, norm, write_jsonl
 from ..utils.rdf_export import DEFAULT_BASE_IRI, EU_CURRENCY, ODRL, RULE_CLASS, RULE_LINK, local_name, namespaces, parse_celex
 from ..utils.vocabulary import Vocabulary, load_vocabulary
 from .schema import CELEX, FD375, QUDT_UNIT, bind_prefixes
@@ -38,7 +37,6 @@ RUN_NAME = "gold-ontology"
 KIND_OF = {"permission": "permissions", "prohibition": "prohibitions", "duty": "duties"}
 TYPE_OF_CLASS = {RULE_CLASS[k]: t for t, k in KIND_OF.items()}
 FLAGS = ("exception", "nested_condition", "sanction", "amendment", "validity")
-NONFIT_CATEGORIES = FLAGS + ("other",)
 OPERATIONS = {"J", "R", "A", "DEL", "M"}
 VALIDITY_KINDS = {"entryIntoForce", "application", "endOfValidity"}
 NUMERIC = {"payAmount", "percentage", "count", "elapsedTime"}
@@ -57,15 +55,6 @@ EXCEPTION_MISFITS = {
 
 
 # ----------------------------------------------------------------------------------------------- helpers
-def norm(s: str) -> str:
-    """Same normalisation as the scorer's locate.norm and T16's non-fit anchoring."""
-    s = unicodedata.normalize("NFKC", s or "").lower()
-    s = re.sub(r"[‘’'`´]", "'", s)
-    s = re.sub(r"[“”\"]", '"', s)
-    s = re.sub(r"[^a-z0-9%]+", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
-
-
 def split_pieces(cell: str) -> list[str]:
     return [p.strip() for p in (cell or "").split(" ; ") if p.strip()]
 
@@ -81,31 +70,6 @@ def split_flags(cell: str) -> set[str]:
 def read_gold(gold_dir: Path, celex: str) -> list[dict]:
     with open(Path(gold_dir) / f"{celex}.csv", encoding="utf-8", newline="") as fh:
         return list(csv.DictReader(fh))
-
-
-@dataclass
-class NonFit:
-    """Same fields as T16's NonFitRecord (nonfit/record.py), so its tools can read this log."""
-    run: str
-    CELEX: str
-    chunk_id: str
-    category: str
-    detector: str
-    quote: str = ""
-    anchored: bool = False
-    article: str = ""
-    why: str = ""
-    text: str = ""
-    linked_rule_ids: list[str] = field(default_factory=list)
-    suggested_term: str = ""
-    id: str = ""
-
-    def __post_init__(self) -> None:
-        if self.category not in NONFIT_CATEGORIES:
-            raise ValueError(f"category {self.category!r} not in {NONFIT_CATEGORIES}")
-        if not self.id:
-            key = "|".join([self.run, self.chunk_id, self.detector, self.category, norm(self.quote), self.text])
-            self.id = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
 
 # ------------------------------------------------------------------------------------- enrichment checks
@@ -190,7 +154,7 @@ class GoldBuilder:
         self.eo, self.ent, self.act, self.pol = (self.ns[k] for k in ("eo", "ent", "act", "pol"))
         self.accepted = bind_prefixes(Graph(), base_iri)
         self.candidates = bind_prefixes(Graph(), base_iri)
-        self.nonfit: list[NonFit] = []
+        self.nonfit: list[NonFitRecord] = []
         self.entities: dict[str, dict] = {}       # name -> entity spec (first definition wins)
         self.entity_conflicts: list[str] = []
         self.stats: dict[str, dict] = {}
@@ -208,11 +172,12 @@ class GoldBuilder:
     # ------------------------------------------------------------- non-fit log
     def add_nonfit(self, celex: str, g: dict, category: str, detector: str, why: str,
                    text: str = "", suggested: str = "", act_text: str = "") -> None:
+        """One record in T16's format (nonfit/record.py); chunk_id is empty because gold rows are act-level."""
         quote = g.get("quote", "")
-        self.nonfit.append(NonFit(run=RUN_NAME, CELEX=celex, chunk_id="", category=category, detector=detector,
-                                  quote=quote, anchored=bool(norm(quote)) and norm(quote) in norm(act_text),
-                                  article=g.get("article", ""), why=why, text=text,
-                                  linked_rule_ids=[g["gold_id"]], suggested_term=suggested))
+        self.nonfit.append(NonFitRecord(run=RUN_NAME, CELEX=celex, chunk_id="", category=category, detector=detector,
+                                        quote=quote, anchored=is_anchored(quote, act_text),
+                                        article=g.get("article", ""), why=why, text=text,
+                                        linked_rule_ids=[g["gold_id"]], suggested_term=suggested))
 
     # --------------------------------------------------------------- entities
     def add_entities(self, celex: str, specs: list[dict]) -> None:
@@ -621,9 +586,7 @@ def main() -> None:
     schema.serialize(out / "l0_schema.ttl", format="turtle")
     b.accepted.serialize(out / "l1_gold.ttl", format="turtle")
     b.candidates.serialize(out / "l1_gold_candidates.ttl", format="turtle")
-    with open(out / "nonfit.jsonl", "w", encoding="utf-8", newline="\n") as fh:
-        for n in b.nonfit:
-            fh.write(json.dumps(asdict(n), ensure_ascii=False) + "\n")
+    write_jsonl(b.nonfit, out / "nonfit.jsonl")
     cov = coverage_rows(res)
     with open(out / "coverage.csv", "w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(cov[0]))
