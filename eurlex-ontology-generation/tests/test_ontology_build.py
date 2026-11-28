@@ -247,11 +247,31 @@ def test_valid_build_has_no_violations(built):
                                   if r["severity"] == "Violation"]
 
 
-def test_accepted_alone_flags_only_the_missing_assignee(built):
+NO_ASSIGNEE = "A rule needs an odrl:assignee (the party holding the permission, prohibition or duty)."
+GOLD_UNSPECIFIED = "Gold rule without odrl:assignee: the act names no bearer (gold assignee 'unspecified')."
+
+
+def _messages(v, severity):
+    return [r["message"] for r in v["project_shapes"]["results"] + v["extension_shapes"]["results"]
+            if r["severity"] == severity]
+
+
+def test_gold_rule_with_unspecified_bearer_is_a_warning_not_a_violation(built):
+    # 32018R1300-004: gold assignee "unspecified", inferred bearer only in the candidate file (Jernej 2026-11-28)
     v = validate(full(built, candidates=False), reasoner=False)
-    msgs = {r["message"] for r in v["project_shapes"]["results"] + v["extension_shapes"]["results"]
-            if r["severity"] == "Violation"}
-    assert msgs == {"A rule needs an odrl:assignee (the party holding the permission, prohibition or duty)."}
+    assert _messages(v, "Violation") == []
+    assert GOLD_UNSPECIFIED in _messages(v, "Warning")
+
+
+@pytest.mark.parametrize("fault", [
+    lambda g: g.remove((POL["rule/32014R0833-003"], ODRL.assignee, None)),          # gold names a bearer, link lost
+    lambda g: (g.remove((POL["rule/32018R1300-004"], EO.source, None)),              # not gold: pipeline-like rule
+               g.remove((POL["rule/32018R1300-004"], ODRL.assignee, None))),
+])
+def test_missing_assignee_is_still_a_violation_outside_unspecified_gold(built, fault):
+    g = full(built)
+    fault(g)
+    assert NO_ASSIGNEE in _messages(validate(g, reasoner=False), "Violation")
 
 
 @pytest.mark.parametrize("fault, message", [
