@@ -73,7 +73,8 @@ class AgentConfig:
     skills_dir: str | None = None
     memory_dir: str | None = None
     traces_dir: str | None = None
-    nonfit_tool: bool = True                        # offer report_nonfit (T16); off = the A2 tool set
+    nonfit_tool: bool = False                       # offer report_nonfit (T16); off = the A2 tool set (default:
+                                                    # it lowered hard-case recall in P1, so unscored runs only)
     nonfit_dir: str | None = None                   # <CELEX>.jsonl non-fit log, as nonfit.scan writes
     run_name: str = ""                              # written into each non-fit record
     llm: Callable[..., ChatTurn] | None = None      # (messages, tools, tool_choice) -> ChatTurn

@@ -306,7 +306,15 @@ DEROGATION = "By way of derogation from Article 2(1), Member States may postpone
 
 
 def nonfit_cfg(tmp_path, llm, **kw):
+    kw.setdefault("nonfit_tool", True)
     return cfg(tmp_path, llm, nonfit_dir=str(tmp_path / "nonfit_log"), run_name="t", **kw)
+
+
+def test_nonfit_tool_is_off_by_default(tmp_path):
+    llm = FakeLLM([], default=submit(onto()))
+    run_chunk(make_act(), "32099L0001_2", cfg(tmp_path, llm))
+    assert "report_nonfit" not in llm.calls[0]["tool_names"]
+    assert "report_nonfit" not in llm.calls[0]["messages"][0]["content"]
 
 
 def read_log(tmp_path):

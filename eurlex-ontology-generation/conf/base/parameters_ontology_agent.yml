@@ -31,8 +31,10 @@ ontology_agent:
 
   # Non-fit tracking (T16): the report_nonfit tool logs provisions the rule schema
   # cannot hold, one <CELEX>.jsonl per act (same format as nonfit.scan). It never
-  # changes what is submitted. false = the T9 A2 tool set.
-  nonfit_tool: true
+  # changes what is submitted. false = the T9 A2 tool set. Off for scored runs
+  # (Jernej 2026-11-28): in P1 the agent sometimes reported a provision instead of
+  # extracting it (M3 60 -> 55); switch on only for unscored logging runs.
+  nonfit_tool: false
   nonfit_dir: data/04_feature/nonfit_log
 
   candidates_directory: data/04_feature/ontology_candidates
