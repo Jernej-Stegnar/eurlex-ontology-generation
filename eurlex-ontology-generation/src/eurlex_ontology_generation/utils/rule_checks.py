@@ -336,3 +336,63 @@ def party_keys(onto: dict) -> set[str]:
     return {group_key("class", str(e["name"])) for section in ("classes", "individuals")
             for e in onto.get(section) or []
             if isinstance(e, dict) and e.get("type") == "Party" and e.get("name")}
+
+
+def sentence_rule_issues(kind: str, rule: dict, sentence: str, text: str | None = None,
+                         party_names: set[str] | None = None) -> list[dict]:
+    """Issues of a rule taken from `sentence` (not yet located in the chunk): a rule
+    added for one sentence must pass the checks on that same sentence."""
+    return _rule_issues_on(kind, rule, sentence, text, party_names)
+
+
+# ------------------------------------------------------------------- actors
+_SUBJECT_PRONOUN = re.compile(r"^(?:it|they)$", re.I)
+_PASSIVE = re.compile(r"\b(?:shall|must|may)\s+(?:not\s+)?(?:\w+ly\s+)?be\s+(?:\w+ly\s+)?"
+                      r"(\w+(?:ed|en)|laid|made|borne|set|held|paid|kept|sent|done)\b", re.I)
+# as _PASSIVE_BY, also with one word between participle and agent ("made available by")
+_PASSIVE_BY_LOOSE = re.compile(
+    r"\b(?:shall|must|may)\s+(?:not\s+)?(?:\w+ly\s+)?be\s+(?:\w+ly\s+)?(\w+)\s+(?:\w+\s+)?by\s+([^,.;:]{2,80})",
+    re.I)
+# "X shall be empowered / entitled / required to ...": X holds the rule
+_HOLDER_PARTICIPLES = {"empowered", "entitled", "authorised", "authorized", "required", "obliged",
+                       "allowed", "permitted"}
+
+
+def _subject(sentence: str) -> str:
+    """The words before the first modal, without numbering and introductory clauses:
+    'By 30 June of each year, the Commission shall ...' -> 'the Commission';
+    'The Commission, in accordance with ..., shall ...' -> 'The Commission'."""
+    cues = modal_cues(sentence)
+    lead = _NUMBERING.sub("", sentence[: cues[0][0]] if cues else "").strip()
+    parts = [p.strip() for p in lead.split(",")]
+    return parts[-1] or parts[0]
+
+
+def named_actor(sentence: str, party_names: Any) -> str | None:
+    """Who the sentence says acts, if it names one: the agent of a passive ('shall be
+    borne by Jordan'), a subject pronoun, or a party that is the head of the subject of
+    an active sentence ('The Commission shall ...'). None when no actor is named: 'The
+    loans shall have a maximum average maturity of 15 years'; 'The Union's assistance
+    shall ...' and 'The detailed terms of the assistance shall ...' (the head is
+    'assistance', 'terms'); 'The Commission shall be assisted by a committee' (the
+    subject of a passive undergoes the action, and 'a committee' is no given party)."""
+    for m in _PASSIVE_BY_LOOSE.finditer(sentence):
+        agent = m.group(2).strip()
+        if not re.match(r"(?:an?|any|one)\s", agent, re.I):
+            return agent
+    passive = _PASSIVE.search(sentence)
+    if passive and passive.group(1).lower() not in _HOLDER_PARTICIPLES:
+        return None
+    subject = _subject(sentence)
+    if _SUBJECT_PRONOUN.match(subject):
+        return subject
+    # the head of a noun phrase comes before its 'of ...' complement
+    words = re.findall(r"[A-Za-z]+", re.split(r"\s+of\s+", subject, maxsplit=1)[0].replace("'s", ""))
+    if not words:
+        return None
+    head = _stems(words[-1])
+    for name in party_names or ():
+        forms = [str(name), *_surface_forms(str(name))]
+        if name_in_quote(name, subject) and head and any(head <= _stems(f) for f in forms):
+            return str(name)
+    return None

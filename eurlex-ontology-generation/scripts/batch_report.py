@@ -7,7 +7,9 @@ although their ontology did not change, and source concepts that cannot be
 found in the refined ontology. `layers`, `checks` and `identity` measure the
 second supervisor feedback: what comes only from chunks that never passed review,
 elements that contradict their own sentence (utils/rule_checks.py), and concepts
-that share a Wikidata / EuroVoc identifier.
+that share a Wikidata / EuroVoc identifier. `missing_items` counts the outcome the
+reviser gave each item of the review's to_add list, per round
+(pipelines/ontology_revision/missing_items.py).
 
 Example (files copied from a Colab run, see data/09_baseline/):
   uv run python scripts/batch_report.py \
@@ -242,6 +244,42 @@ def revisions_report(all_rounds) -> dict:
     }
 
 
+MAX_OPEN_EXAMPLES = 15
+
+
+def missing_items_report(all_rounds) -> dict:
+    """Per revision round: to_add items, their outcome (added / declined / open) per kind,
+    who decided, decline reasons, LLM calls, items left without any outcome."""
+    out = {}
+    if "round" not in all_rounds.columns:
+        return out
+    for rnd, df in sorted(all_rounds.groupby(all_rounds["round"].fillna(0).astype(int))):
+        outcomes, reasons, actors, open_examples = Counter(), Counter(), Counter(), []
+        items = without = calls = 0
+        for _, row in df.iterrows():
+            to_add = _load(row.get("to_add")) or []
+            resolution = _load(row.get("to_add_resolution")) or []
+            ids = {r.get("id") for r in resolution if isinstance(r, dict)}
+            items += len(to_add)
+            without += sum(1 for i in to_add if isinstance(i, dict) and i.get("id") not in ids)
+            for r in resolution:
+                if not isinstance(r, dict):
+                    continue
+                outcomes[f"{r.get('kind')}:{r.get('outcome')}"] += 1
+                actors[f"{r.get('outcome')}:{r.get('by') or r.get('actor')}"] += 1
+                calls += int(r.get("attempts") or 0)
+                if r.get("outcome") == "declined":
+                    reasons[f"{r.get('kind')}:{r.get('reason_code')}"] += 1
+                if r.get("outcome") == "open" and len(open_examples) < MAX_OPEN_EXAMPLES:
+                    what = r.get("term") or (r.get("sentence") or "")[:120]
+                    open_examples.append(f"{row['chunk_id']} {what}: {r.get('reason', '')[:160]}")
+        out[str(rnd)] = {"to_add_items": items, "items_without_outcome": without,
+                         "outcomes": dict(sorted(outcomes.items())), "decided_by": dict(sorted(actors.items())),
+                         "decline_reasons": dict(reasons.most_common()), "llm_calls": calls,
+                         "open_examples": open_examples}
+    return out
+
+
 def _entity_keys(onto) -> dict:
     keys = {}
     for section in ("classes", "individuals"):
@@ -279,20 +317,24 @@ def coverage_report(source_ontos, refined, merge_coverages=None) -> dict:
         "refined_rules": {k: len(rm.get(k) or []) for k in RULE_KINDS},
     }
     if merge_coverages:
-        fate: dict[str, dict] = {}
+        # a name can have several entries (e.g. split as a class, kept whole as the asset
+        # of a rule and split later by the refinement): any entry that explains it counts
+        fate: dict[str, list[dict]] = defaultdict(list)
         for cov in merge_coverages:
             for m in cov.get("concept_mapping") or []:
-                if isinstance(m.get("name"), str) and (m["name"] not in fate or m["status"] != "dropped"):
-                    fate[m["name"]] = m
+                if isinstance(m.get("name"), str):
+                    fate[m["name"]].append(m)
         explained, unexplained = {}, []
         for name in missing:
-            m = fate.get(name)
-            canonical = m and m.get("canonical")
-            targets = canonical if isinstance(canonical, list) else [canonical]
-            if m and m["status"] == "dropped":
-                explained[name] = f"dropped: {m['reason']}"
-            elif m and targets and all(t and group_key("class", t) in target for t in targets):
-                explained[name] = f"{m['status']} into {', '.join(targets)}"
+            for m in fate.get(name, []):
+                canonical = m.get("canonical")
+                targets = canonical if isinstance(canonical, list) else [canonical]
+                if m["status"] == "dropped":
+                    explained[name] = f"dropped: {m['reason']}"
+                    break
+                if targets and all(t and group_key("class", t) in target for t in targets):
+                    explained[name] = f"{m['status']} into {', '.join(targets)}"
+                    break
             else:
                 unexplained.append(name)
         out["not_found_explained"] = explained
@@ -436,6 +478,7 @@ def main() -> None:
         report["unchanged_rereviews"] = unchanged_rereviews(reviews)
     if revisions is not None:
         report["revisions"] = revisions_report(revisions)
+        report["missing_items"] = missing_items_report(revisions)
     if args.refined:
         refined = json.loads(Path(args.refined).read_text(encoding="utf-8"))
         if args.unreviewed:

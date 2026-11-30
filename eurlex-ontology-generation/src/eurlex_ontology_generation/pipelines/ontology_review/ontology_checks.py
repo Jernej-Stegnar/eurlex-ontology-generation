@@ -4,6 +4,7 @@ Everything that can be verified mechanically is verified here, so the LLM
 judge only has to handle the semantic part of the review.
 """
 
+import hashlib
 import json
 import math
 import re
@@ -778,35 +779,84 @@ def _sentence_with(term: str, text: str) -> str:
     return ""
 
 
+def to_add_id(kind: str, value: str) -> str:
+    """Stable id of a to_add item: the same term or sentence gets the same id in every
+    round, so the reviser's answer for it can be found again."""
+    return f"{kind[0]}_{hashlib.sha1(_norm(value).encode('utf-8')).hexdigest()[:10]}"
+
+
 def build_to_add(missing_concepts: list[str], grounded: list[dict], findings: list[dict],
                  text: str) -> list[dict]:
     """What the revision must add: concepts the reviewer found missing (verified),
-    and article sentences that state a rule no rule covers (modal_without_rule)."""
+    and article sentences that state a rule no rule covers (modal_without_rule).
+    Each item has an `id`; the reviser answers it (to_add_resolution)."""
     items, seen = [], set()
     for term in list(missing_concepts) + [w["term"] for w in grounded if w.get("kind") == "missing"]:
         key = _norm(term)
         if key and key not in seen:
             seen.add(key)
-            items.append({"kind": "concept", "term": term, "evidence": _sentence_with(term, text)})
+            items.append({"id": to_add_id("concept", term), "kind": "concept", "term": term,
+                          "evidence": _sentence_with(term, text)})
     for f in findings:
         if f["code"] == "modal_without_rule" and f.get("data"):
-            items.append({"kind": "rule", "list": f["data"]["rule_kind"], "sentence": f["data"]["sentence"]})
+            sentence = f["data"]["sentence"]
+            items.append({"id": to_add_id("rule", sentence), "kind": "rule", "list": f["data"]["rule_kind"],
+                          "sentence": sentence, "cue": f["data"].get("cue")})
     return items[:MAX_TO_ADD]
 
 
-def check_to_add(onto: dict | None, to_add: list[dict]) -> list[dict]:
-    """After a revision: concepts the revision had to add and did not.
-    (Rule sentences are re-checked by modal_without_rule on the revised ontology.)"""
+def _resolution_by_id(resolution: list[dict] | None) -> dict[str, dict]:
+    return {r["id"]: r for r in resolution or [] if isinstance(r, dict) and r.get("id")}
+
+
+def _declined_finding(kind: str, what: str, res: dict) -> dict:
+    return _finding(
+        "missing_declined", "info",
+        f"The revision did not add the missing {kind} {what}: {res.get('reason_code')}"
+        + (f" ({res['reason'][:200]})" if res.get("reason") else "") + ".",
+        data={"id": res.get("id"), "kind": kind, "reason_code": res.get("reason_code"),
+              "actor": res.get("actor")})
+
+
+def check_to_add(onto: dict | None, to_add: list[dict], resolution: list[dict] | None = None) -> list[dict]:
+    """After a revision: concepts the revision had to add and did not. A concept the
+    reviser declined with an accepted reason (`resolution`, outcome declined) is
+    reported as info (missing_declined), not as missing_not_addressed. Rule sentences
+    are re-checked by modal_without_rule on the revised ontology (declined_rule_ids)."""
     findings = []
+    by_id = _resolution_by_id(resolution)
+    classes = {c.get("name") for c in _dicts((onto or {}).get("classes"))}
     for item in to_add or []:
-        if item.get("kind") == "concept" and not _is_modelled(item.get("term", ""), onto):
-            findings.append(_finding(
-                "missing_not_addressed", "warning",
-                f"The revision did not add the missing concept '{item['term']}'.",
-                f"Add '{item['term']}' as a class grounded in: \"{item.get('evidence', '')[:200]}\"",
-                data=item,
-            ))
+        if item.get("kind") != "concept":
+            continue
+        res = by_id.get(item.get("id") or to_add_id("concept", item.get("term", "")), {})
+        if _is_modelled(item.get("term", ""), onto) or (
+                res.get("outcome") == "added" and res.get("added") in classes):
+            continue
+        if res.get("outcome") == "declined":
+            findings.append(_declined_finding("concept", f"'{item.get('term')}'", res))
+            continue
+        findings.append(_finding(
+            "missing_not_addressed", "warning",
+            f"The revision did not add the missing concept '{item['term']}'.",
+            f"Add '{item['term']}' as a class grounded in: \"{item.get('evidence', '')[:200]}\"",
+            data=item,
+        ))
     return findings
+
+
+def apply_declined_rules(findings: list[dict], resolution: list[dict] | None) -> list[dict]:
+    """modal_without_rule of a sentence the reviser declined with an accepted reason
+    (no addressee, procedural reference, ...) becomes info missing_declined: the
+    sentence has an answer, recorded with its reason, and no longer blocks approval."""
+    by_id = {i: r for i, r in _resolution_by_id(resolution).items()
+             if r.get("kind") == "rule" and r.get("outcome") == "declined"}
+    out = []
+    for f in findings:
+        sentence = (f.get("data") or {}).get("sentence")
+        res = by_id.get(to_add_id("rule", sentence)) if f["code"] == "modal_without_rule" and sentence else None
+        out.append(_declined_finding("rule", f"of \"{sentence[:200]}\"", res) if res else f)
+    return out
 
 
 def revision_brief(review: dict | str) -> str:

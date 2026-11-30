@@ -1,13 +1,15 @@
 import json
 from pathlib import Path
+from typing import Annotated
 
 import pandas as pd
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from ...utils.llm_client import llm_chat, run_parallel
 from ...utils.persist import append_dedup_csv
 from ...utils.provenance import strip_provenance
 from .ontology_checks import (
+    apply_declined_rules,
     build_to_add,
     check_to_add,
     compute_scores,
@@ -19,26 +21,39 @@ from .ontology_checks import (
     verify_weaknesses,
 )
 
+# Upper bounds that make the grammar-constrained answer finite (as in
+# utils/ontology_schema.py). Without them the judge can stay inside one list or string
+# until num_predict runs out, and at temperature 0 it does so again on every retry
+# (chunk 32016D2371_5, phase 3 of the second feedback). The bounds are well above what
+# the reviews of batches 46-53 used (at most 3 strengths, 9 weaknesses, 6 missing
+# concepts; strings under 900 characters).
+Short = Annotated[str, StringConstraints(max_length=200)]
+Sentence = Annotated[str, StringConstraints(max_length=300)]
+Path_ = Annotated[str, StringConstraints(max_length=120)]
+Quote = Annotated[str, StringConstraints(max_length=900)]
+Fix = Annotated[str, StringConstraints(max_length=700)]
+MAX_ITEMS = 10
+
 
 # Schema representing a single identified weakness in the candidate ontology
 class Weakness(BaseModel):
-    claim: str = Field(
+    claim: Sentence = Field(
         description="One-sentence description of the problem."
     )
-    json_path: str = Field(
+    json_path: Path_ = Field(
         description=(
             "Dot path in the candidate ontology where the problem is, e.g. "
             "'rights_model.duties' or 'classes[0].type'. Empty string if it "
             "concerns only the source text."
         )
     )
-    quote: str = Field(
+    quote: Quote = Field(
         description=(
             "Exact quote copied verbatim from the source text or from the "
             "candidate ontology that supports the claim."
         )
     )
-    suggested_fix: str = Field(
+    suggested_fix: Fix = Field(
         description="Concrete change to the ontology that would fix this problem."
     )
 
@@ -47,11 +62,11 @@ class Weakness(BaseModel):
 class Review(BaseModel):
     overall_score: int = Field(ge=1, le=5)
     odrl_compliance: int = Field(ge=1, le=5)
-    strengths: list[str]
-    weaknesses: list[Weakness]
-    missing_concepts: list[str]
-    unsupported_concepts: list[str]
-    hallucinations: list[str]
+    strengths: list[Sentence] = Field(max_length=5)
+    weaknesses: list[Weakness] = Field(max_length=MAX_ITEMS)
+    missing_concepts: list[Short] = Field(max_length=MAX_ITEMS)
+    unsupported_concepts: list[Short] = Field(max_length=MAX_ITEMS)
+    hallucinations: list[Short] = Field(max_length=MAX_ITEMS)
 
 
 # Calculate the persistent group identifier for a batch
@@ -187,9 +202,13 @@ def _call_judge(
     is_local = backend.get("provider", "ollama") == "ollama"
 
     for attempt in range(max_retries + 1):
+        # at temperature 0 a different seed repeats the same output: a runaway answer
+        # (done_reason=length) comes back identical. Warm up a little on every retry,
+        # as the revision does.
+        attempt_temperature = temperature if attempt == 0 else min(temperature + 0.3 * attempt, 0.9)
         try:
             response = llm_chat(
-                backend, model, system_prompt, user_prompt, temperature,
+                backend, model, system_prompt, user_prompt, attempt_temperature,
                 schema_model=Review,
                 seed=seed + attempt,
                 num_ctx=num_ctx,
@@ -448,6 +467,9 @@ def review_ontologies(
                 segments = chunk["segments"]
         ontology_json = row["ontology"]
         to_add = _json_list(row.get("to_add"))
+        # the reviser's outcome for each to_add item (revisions only); carried to the
+        # next revision so that a declined item is not asked again
+        resolution = _json_list(row.get("to_add_resolution"))
 
         # Unchanged since the last review: reuse it instead of asking the judge again
         prev = previous.get(row["chunk_id"])
@@ -463,13 +485,18 @@ def review_ontologies(
                 "error_reason": None, "automatic_checks": prev.get("automatic_checks"),
                 "approved": prev_approved, "revision_required": False,
                 "segments": segments, "to_add": json.dumps(review_dict.get("to_add") or [], ensure_ascii=False),
+                "to_add_resolution": json.dumps(resolution or _json_list(prev.get("to_add_resolution")),
+                                                ensure_ascii=False),
             }
 
         # Run deterministic rule checks on candidate JSON; after a revision, also
         # check that what the review asked to add was added
         onto, findings = run_deterministic_checks(ontology_json, chunk_text)
-        if onto is not None and to_add:
-            findings += check_to_add(onto, to_add)
+        if onto is not None:
+            # sentences declined with an accepted reason no longer block (missing_declined)
+            findings = apply_declined_rules(findings, resolution)
+            if to_add:
+                findings += check_to_add(onto, to_add, resolution)
 
         status = "ok"
         error_reason = None
@@ -540,6 +567,7 @@ def review_ontologies(
             "revision_required": revision_required,
             "segments": segments,      # chunk -> act offsets, for the provenance of revisions
             "to_add": json.dumps(review_dict.get("to_add") or [], ensure_ascii=False),
+            "to_add_resolution": json.dumps(resolution, ensure_ascii=False),
         }
 
     rows = [row for _, row in ontology_candidates.iterrows()]

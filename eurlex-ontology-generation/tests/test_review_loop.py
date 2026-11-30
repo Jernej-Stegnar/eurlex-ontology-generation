@@ -19,6 +19,7 @@ from eurlex_ontology_generation.pipelines.ontology_review.ontology_checks import
 from eurlex_ontology_generation.pipelines.ontology_revision.nodes import (
     persist_ontology_revisions,
 )
+from eurlex_ontology_generation.utils.llm_client import LLMResult
 from eurlex_ontology_generation.utils.ontology_cleanup import empty_ontology
 
 TEXT = ("§ Recitals (6)–(7)\n(6) The Memorandum of Understanding defines the policy conditions. "
@@ -150,3 +151,26 @@ def test_missing_claim_patterns(claim):
         _MISSING_CLAIM,
     )
     assert _MISSING_CLAIM.search(claim)
+
+
+def test_judge_answer_is_bounded_and_retries_warm(monkeypatch):
+    """A runaway judge answer (done_reason=length) at temperature 0 repeats itself with
+    any seed: the schema bounds lists and strings, and retries are warmer."""
+    schema = review_nodes.Review.model_json_schema()
+    assert schema["properties"]["missing_concepts"]["maxItems"] == review_nodes.MAX_ITEMS
+    assert schema["$defs"]["Weakness"]["properties"]["quote"]["maxLength"] == 900  # noqa: PLR2004
+    temperatures = []
+    good = review_nodes.Review(overall_score=4, odrl_compliance=4, strengths=[], weaknesses=[],
+                               missing_concepts=[], unsupported_concepts=[], hallucinations=[])
+
+    def fake(backend, model, system, user, temperature, **kw):
+        temperatures.append(temperature)
+        if len(temperatures) == 1:
+            return LLMResult("{", "length", 10, 2048)
+        return LLMResult(good.model_dump_json(), "stop", 10, 50)
+    monkeypatch.setattr(review_nodes, "llm_chat", fake)
+    review, error = review_nodes._call_judge(backend={"provider": "openai_compatible"}, model="m",
+                                             system_prompt="s", user_prompt="u", temperature=0.0, seed=1,
+                                             num_ctx=16384, num_predict=2048, max_retries=2)
+    assert error is None and review is not None
+    assert temperatures[0] == 0.0 and temperatures[1] > 0.0

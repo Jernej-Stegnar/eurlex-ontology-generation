@@ -7,7 +7,7 @@ relations (grammar-constrained decoding). The same model validates revisions.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from pydantic import BaseModel, Field, StringConstraints, create_model
 
@@ -112,6 +112,50 @@ def build_rules_model(vocabulary_path: str | None = None) -> type[BaseModel]:
     """Schema of the rules-only pass: just the rights model (permissions,
     prohibitions, duties), same Rule fields as the full extraction."""
     return build_ontology_model(vocabulary_path).model_fields["rights_model"].annotation
+
+
+# Why a sentence or term the review flagged as missing is not added (the reviser
+# answers one item at a time, pipelines/ontology_revision/missing_items.py).
+RULE_DECLINE_CODES = ("already_covered", "no_addressee", "procedural_reference", "definition",
+                      "formal_clause", "descriptive_statement")
+CONCEPT_DECLINE_CODES = ("already_modelled", "provision_reference", "value_or_date", "not_an_entity",
+                         "too_generic")
+
+
+def _rule_and_class(vocabulary_path: str | None):
+    model = build_ontology_model(vocabulary_path)
+    rights = model.model_fields["rights_model"].annotation
+    rule = get_args(rights.model_fields["duties"].annotation)[0]
+    cls = get_args(model.model_fields["classes"].annotation)[0]
+    return rule, cls
+
+
+@lru_cache(maxsize=4)
+def build_missing_rule_model(vocabulary_path: str | None = None) -> type[BaseModel]:
+    """Answer for one sentence the ontology misses: the rule it states, or why none."""
+    rule, _ = _rule_and_class(vocabulary_path)
+    return create_model(
+        "MissingRuleAnswer",
+        decision=(Literal["add_rule", "not_a_rule"], ...),
+        rule=(rule | None, Field(None, description="The rule the sentence states (add_rule).")),
+        reason_code=(Literal[(*RULE_DECLINE_CODES, "none")], Field("none", description="Why no rule (not_a_rule).")),
+        covered_by=(Name, Field("", description="action_label of the existing rule (already_covered).")),
+        reason=(Text, ""),
+    )
+
+
+@lru_cache(maxsize=4)
+def build_missing_concept_model(vocabulary_path: str | None = None) -> type[BaseModel]:
+    """Answer for one term the ontology misses: the class to add, or why none."""
+    _, cls = _rule_and_class(vocabulary_path)
+    return create_model(
+        "MissingConceptAnswer",
+        decision=(Literal["add_class", "not_a_concept"], ...),
+        cls=(cls | None, Field(None, alias="class", description="The class or individual to add (add_class).")),
+        reason_code=(Literal[(*CONCEPT_DECLINE_CODES, "none")], Field("none", description="Why no class.")),
+        covered_by=(Name, Field("", description="Name of the existing class (already_modelled).")),
+        reason=(Text, ""),
+    )
 
 
 EXPECTED_TOP_LEVEL_KEYS = [

@@ -128,7 +128,8 @@ reports repaired vs removed.
   `to_add`, hallucinations; no discarded claims, scores or strengths) and must
   add every item. The list travels with the revision row; the next review
   checks it (`missing_not_addressed` for concepts; rule sentences are re-checked
-  by `modal_without_rule`). Deterministic amendments (undefined entities,
+  by `modal_without_rule`). Every item has a stable `id`, and the reviser answers
+  each one separately (section 0j). Deterministic amendments (undefined entities,
   gazetteer typing, leakage) are applied by the normaliser after the revision.
 - `approval_thresholds.blocking_codes` (rule_from_recital, ungrounded_value,
   modal_without_rule, missing_not_addressed) block approval by themselves.
@@ -142,6 +143,10 @@ reports repaired vs removed.
   settled for the batch runner's early stop.
 - Revisions are stored per `(chunk_id, round)`; the re-review reads the round it
   judges, the merge and `batch_report.py` the latest round of each chunk.
+- The judge's answer schema (`Review`, `Weakness`) bounds its lists (at most 10
+  items, 5 strengths) and strings, and retries are warmer (+0.3 per attempt), as in
+  the revision: at temperature 0 a runaway answer (`done_reason=length`) comes back
+  identical with any seed, and one such chunk failed a whole batch.
 
 ### 0f. Merge coverage: no silent losses
 - Every class mention of the merged ontologies gets a fate in a
@@ -295,6 +300,73 @@ ontology (`utils/review_layers.py`).
   (actor `human`). The curation workbench validates decisions on both layers.
 - `scripts/link_concepts.py` links the concepts of both layers;
   `scripts/batch_report.py --unreviewed` counts both.
+
+### 0j. One answer per missing item
+
+A small model that rewrites a whole ontology skips items of `to_add`, and nobody
+knew which. After the whole-ontology revision, `pipelines/ontology_revision/
+missing_items.py` gives every item an outcome, stored per item in the revision
+column `to_add_resolution` (`{id, kind, outcome, actor, attempts, reason_code,
+reason, added, covered_by}`):
+
+- **added**: the revision already covers it (`by: revision`: a rule of the item's
+  list rests on its sentence, or the term is a class), or one small LLM call for
+  that item added it;
+- **declined**: the item is not a rule / not a concept, with a reason code;
+- **open**: no answer passed the checks after `max_attempts` calls (default 2; the
+  refusal is sent back with the second call);
+- **not_revised**: the chunk was not revised (approved or stalled), so nobody was
+  asked; earlier outcomes are kept.
+
+The step runs after the normalisation, provenance and repair of the revised
+ontology, so "covered by the revision" is checked on what will be stored; when a
+call adds something, the ontology is normalised and located again (normalisation
+is idempotent on the rest: 48 of 50 revisions identical on a second pass).
+
+One call per item, constrained to a small schema (`build_missing_rule_model`,
+`build_missing_concept_model` in `utils/ontology_schema.py`): `add_rule` with the
+rule, or `not_a_rule` with `already_covered` (naming the rule), `no_addressee`,
+`procedural_reference`, `definition`, `formal_clause`, `descriptive_statement`;
+for a term, `add_class` or `not_a_concept` (`already_modelled`,
+`provision_reference`, `value_or_date`, `not_an_entity`, `too_generic`). Code
+checks every answer before using it:
+
+- an added rule goes to the list the modal states, quotes the item's sentence and
+  must pass the sentence checks of 0h on that sentence (party named, modal and
+  deadline operator consistent, party is not the asset, passive agent); an asset
+  the sentence does not name is cleared instead of refusing the rule; its party and
+  asset are defined as classes (`define_rule_entities`, shared with the rules pass);
+- `already_covered` must name a rule of that list;
+- a sentence that names who acts cannot be declined (`rule_checks.named_actor`):
+  the agent of a passive ("shall be borne by Jordan"), a subject pronoun, or a
+  party that is the head of the subject of an active sentence ("The Commission
+  shall ..."). Sentences without an actor can be declined: "The loans shall have a
+  maximum average maturity of 15 years", "The Union's assistance shall be
+  implemented in accordance with Regulation ..." (head: assistance), "The
+  Commission shall be assisted by a committee" (the subject of a passive undergoes
+  the action);
+- a sentence without an actor whose proposed rules were all refused is declined in
+  code (`no_addressee`, actor `normalizer`): on the first Colab run gemma3:4b never
+  declined a rule sentence, it invented a party instead, and the refusal carries a
+  hint that `no_addressee` is the answer when nobody acts;
+- an added class must be named in the sentence of its term;
+- terms that cannot be classes are declined in code, with no call: modal words
+  ("may" is not the month here), dates, amounts, provision references
+  (`class_disposition` of the merge), lower-case words the text uses only as verbs
+  ("shall monitor", never "the monitor"), and "terms" longer than 10 words.
+
+After normalisation and repair, an item reported as added must still be there,
+otherwise it becomes open (`finalize_resolution`). Declined items are carried by
+the review to the next revision, which does not ask them again. In the next review
+a declined rule sentence becomes the info finding `missing_declined` instead of
+`modal_without_rule`, and a declined concept `missing_declined` instead of
+`missing_not_addressed`, so they no longer block approval; open items still do.
+Events: `missing_item_added`, `missing_item_declined` (actor `llm_reviser`, or
+`normalizer` for the code decisions), `missing_item_open`. Settings:
+`ontology_revision.missing_items` (`enabled`, `max_items`, `max_attempts`, the two
+pairs of prompts). `scripts/batch_report.py` counts the outcomes per round
+(`missing_items`: outcomes per kind, who decided, decline reasons, LLM calls,
+items without an outcome, open examples).
 
 ### 1. Inconsistent typing
 | Layer | Where | What it does |

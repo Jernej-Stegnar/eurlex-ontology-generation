@@ -122,6 +122,66 @@ ontology_revision:
       ]
     }}
 
+  # One answer per missing item (pipelines/ontology_revision/missing_items.py). After the
+  # whole-ontology revision, each item of the review's to_add list that is still missing
+  # gets one small LLM call: add the rule / class, or say why not (reason code). Code
+  # checks the answer (the rule must pass the sentence checks on its sentence; a
+  # sentence that names who acts cannot be declined) and records the outcome per item
+  # in the revision column to_add_resolution: added | declined | open. Declined items
+  # are info in the next review; open items still block approval.
+  # Placeholders: rule prompts {text} {sentence} {list} {classes} {rules} {feedback};
+  # concept prompts {text} {term} {sentence} {classes} {feedback}; plus the vocabulary
+  # ones. Literal braces doubled.
+  missing_items:
+    enabled: true
+    max_items: 12          # items answered per chunk (the review lists at most 12)
+    max_attempts: 2        # a refused answer is sent back once with the reason
+    num_predict: 1024
+    rule_system_prompt: |
+      You check one sentence of an article of an EU legal act. A reviewer found that the ontology has no rule for it. The sentence belongs to the list in brackets: permissions (a party MAY act), prohibitions (a party MUST NOT act), duties (a party MUST act).
+      Decide:
+      - "add_rule": the sentence says that someone may, must or must not do something. Return that one rule:
+        party: who acts, named as in the sentence, CamelCase or snake_case (in "shall be borne by Jordan" the party is Jordan; reuse the name of an existing class when it is the same entity);
+        action: one canonical verb from: {actions} ("other" if none fits); action_label: the verb and its object with words of the sentence, snake_case;
+        asset: what the action applies to, named as in the sentence, or "";
+        constraints: dates, periods or amounts of the sentence, left_operand from: {left_operands}; operator from: {operators} ("by", "not later than", "within": lteq; "from", "not earlier than": gteq);
+        evidence: the sentence, verbatim.
+      - "not_a_rule": the sentence imposes nothing on anybody. reason_code:
+        already_covered: an existing rule of the same list states it (put its action_label in covered_by);
+        no_addressee: nobody acts ("The loans shall have a maximum average maturity of 15 years");
+        procedural_reference: it only says which act or procedure applies ("shall be implemented in accordance with Regulation ...");
+        definition, formal_clause (entry into force, addressees), descriptive_statement.
+        Give a short reason.
+      A sentence that names who acts ("The Commission shall ...", "... shall be monitored by the Commission") states a rule: add it. Never invent parties, dates or amounts.
+    rule_user_prompt_template: |
+      Article:
+      {text}
+
+      Sentence [{list}]:
+      {sentence}
+
+      Existing classes: {classes}
+      Existing rules: {rules}
+      {feedback}
+      Return ONLY a JSON object {{"decision": "add_rule" | "not_a_rule", "rule": {{"action", "action_label", "party", "assigner", "asset", "provision", "constraints", "evidence"}} or null, "reason_code", "covered_by", "reason"}}.
+    concept_system_prompt: |
+      You check one term of an EU legal act that a reviewer found missing from an ontology.
+      Decide:
+      - "add_class": the term names a thing, an organisation, a document, a fund, a procedure or a kind of thing the text talks about. Return the class: name (the term, CamelCase or snake_case), type one of {core_types}, is_a exactly one parent from this upper ontology (its group must match type):
+      {upper_ontology}
+      kind "individual" for one named thing (a country, an institution, a named fund) or "class" for a kind of thing; description one sentence (max 200 characters); evidence the sentence, verbatim.
+      - "not_a_concept": reason_code already_modelled (an existing class is the same thing: put its name in covered_by), provision_reference, value_or_date, not_an_entity (a verb, an event or a whole statement), too_generic. Give a short reason.
+    concept_user_prompt_template: |
+      Text:
+      {text}
+
+      Missing term: {term}
+      Sentence: {sentence}
+
+      Existing classes: {classes}
+      {feedback}
+      Return ONLY a JSON object {{"decision": "add_class" | "not_a_concept", "class": {{"name", "type", "is_a", "kind", "description", "evidence"}} or null, "reason_code", "covered_by", "reason"}}.
+
   # Re-review loop: the reviews file keeps one row per (chunk, round); the
   # revision reads the latest round. The orchestrator sets this per call.
   round: 1

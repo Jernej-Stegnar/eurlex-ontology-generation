@@ -45,6 +45,26 @@ def _parse(content: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def define_rule_entities(onto: dict, rule: dict, vocab, gazetteer, defined: set,  # noqa: PLR0913
+                         why: str = "of a rules-pass rule") -> list[dict]:
+    """Define as classes the party and asset of a new rule that the ontology lacks
+    (typed by the gazetteer and the vocabulary). Returns the change events."""
+    events = []
+    for slot, core in (("party", "Party"), ("asset", "Asset")):
+        name = rule.get(slot)
+        if not isinstance(name, str) or not name.strip() or name in defined:
+            continue
+        typed = type_entity(name, "", vocab, gazetteer, declared_type=core)
+        entry = {"name": name, "type": typed["type"], "is_a": typed["is_a"],
+                 "kind": typed["kind"], "description": "",
+                 "evidence": rule.get("evidence", "")}
+        onto.setdefault("classes", []).append(entry)
+        defined.add(name)
+        events.append(change("rule_entity_defined", f"{slot} {why}",
+                             target=class_target(name), after=entry))
+    return events
+
+
 def run_rules_pass(onto: dict, chunk_text: str, config: dict, *, llm_backend: dict, model: str,  # noqa: PLR0913
                    temperature: float, vocabulary_path: str | None = None,
                    structured_output: bool = True, num_ctx: int | None = None,
@@ -88,16 +108,5 @@ def run_rules_pass(onto: dict, chunk_text: str, config: dict, *, llm_backend: di
             events.append(change("rule_added_by_rules_pass", f"{kind}", actor="llm_generator",
                                  target=rule_target(kind, rule), after=rule))
             # parties and assets of the new rules must be defined classes
-            for slot, core in (("party", "Party"), ("asset", "Asset")):
-                name = rule.get(slot)
-                if not isinstance(name, str) or not name.strip() or name in defined:
-                    continue
-                typed = type_entity(name, "", vocab, gazetteer, declared_type=core)
-                entry = {"name": name, "type": typed["type"], "is_a": typed["is_a"],
-                         "kind": typed["kind"], "description": "",
-                         "evidence": rule.get("evidence", "")}
-                onto.setdefault("classes", []).append(entry)
-                defined.add(name)
-                events.append(change("rule_entity_defined", f"{slot} of a rules-pass rule",
-                                     target=class_target(name), after=entry))
+            events += define_rule_entities(onto, rule, vocab, gazetteer, defined)
     return events

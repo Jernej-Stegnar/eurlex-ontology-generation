@@ -30,6 +30,7 @@ def create_pipeline(**kwargs) -> Pipeline:
                 "params:ontology_revision.vocabulary_path",
                 "params:ontology_revision.max_retries",
                 "params:ontology_revision.repair",
+                "params:ontology_revision.missing_items",
             ],
             outputs="ontology_revised",
             name="revise_ontologies_node",
