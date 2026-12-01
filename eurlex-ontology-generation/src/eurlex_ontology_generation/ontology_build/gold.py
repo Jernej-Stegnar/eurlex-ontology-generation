@@ -7,14 +7,15 @@ Inputs per act
   act text          Claude/results/eval/gold/source/<CELEX>.txt (only to check that quotes are verbatim)
 
 Outputs
-  accepted graph    rules, policies, eo: facts, links to entity IRIs (eo:source "gold", eo:status "accepted")
-  candidate graph   entity typing and inferred bearers of rules whose gold assignee is unspecified
+  accepted graph    rules, policies, eo: facts, links to entity IRIs (eo:source "gold", eo:status "accepted"), and the
+                    entity typing of acts a human has checked (--typing-accepted)
+  candidate graph   entity typing of unchecked acts and inferred bearers of rules whose gold assignee is unspecified
   non-fit records   T16 format (one JSON object per line), for everything no approved construct can hold
   round trip        the gold rows read back out of the accepted graph, field by field
 
 Usage (from the project folder):
   uv run python -m eurlex_ontology_generation.ontology_build.gold --gold-dir DIR --enrichment-dir DIR \
-      --out DIR 32014R0833 32018R1300
+      --out DIR [--typing-accepted 32014R0833 32018R1300] 32014R0833 32018R1300 ...
 """
 from __future__ import annotations
 
@@ -148,7 +149,11 @@ def check_enrichment(rows: list[dict], enr: dict, act_text: str, vocab: Vocabula
 class GoldBuilder:
     """Builds the accepted and candidate graphs for one or more acts (shared entity IRIs across acts)."""
 
-    def __init__(self, base_iri: str = DEFAULT_BASE_IRI, vocabulary_path: str | None = None):
+    def __init__(self, base_iri: str = DEFAULT_BASE_IRI, vocabulary_path: str | None = None,
+                 typing_accepted: set[str] | frozenset[str] = frozenset()):
+        """`typing_accepted`: CELEX ids of acts whose entity typing a human has checked. Entities those acts define go
+        into the accepted graph; all other entity typing (and every inferred bearer) stays in the candidate graph."""
+        self.typing_accepted = frozenset(typing_accepted)
         self.vocab = load_vocabulary(vocabulary_path)
         self.ns = namespaces(base_iri)
         self.eo, self.ent, self.act, self.pol = (self.ns[k] for k in ("eo", "ent", "act", "pol"))
@@ -181,7 +186,11 @@ class GoldBuilder:
 
     # --------------------------------------------------------------- entities
     def add_entities(self, celex: str, specs: list[dict]) -> None:
-        eo, c = self.eo, self.candidates
+        """Typing of each entity, written once (first definition wins). It goes into the accepted graph when the act is
+        in `typing_accepted`; an entity first written as a candidate moves to the accepted graph when a later checked
+        act defines it the same way (same kind and upper class). A conflicting definition is listed, never promoted."""
+        eo = self.eo
+        checked = celex in self.typing_accepted
         for e in specs:
             name = e.get("name")
             if not name:
@@ -192,8 +201,11 @@ class GoldBuilder:
                     self.entity_conflicts.append(
                         f"{name}: {old.get('kind')}/{old.get('upper')} ({old['_celex']}) vs "
                         f"{e.get('kind')}/{e.get('upper')} ({celex})")
+                elif checked and not old["_accepted"]:
+                    self._promote_entity(name)
                 continue
-            self.entities[name] = {**e, "_celex": celex}
+            self.entities[name] = {**e, "_celex": celex, "_accepted": checked}
+            c = self.accepted if checked else self.candidates
             node = self.ent_iri(name)
             upper = e.get("upper") if e.get("upper") in self.vocab.upper else "Concept"
             core = self.vocab.core_type_of(upper)
@@ -206,10 +218,19 @@ class GoldBuilder:
             c.add((node, RDFS.label, Literal(e.get("label") or name, lang="en")))
             c.add((node, eo.entityKind, Literal("individual" if e.get("kind") == "individual" else "class")))
             c.add((node, eo.coreType, Literal(core)))
-            c.add((node, eo.status, Literal("candidate")))
+            c.add((node, eo.status, Literal("accepted" if checked else "candidate")))
             c.add((node, eo.source, Literal("gold")))
             if e.get("evidence"):
                 c.add((node, eo.quote, Literal(e["evidence"])))
+
+    def _promote_entity(self, name: str) -> None:
+        node = self.ent_iri(name)
+        for p, o in list(self.candidates.predicate_objects(node)):
+            self.candidates.remove((node, p, o))
+            if p != self.eo.status:
+                self.accepted.add((node, p, o))
+        self.accepted.add((node, self.eo.status, Literal("accepted")))
+        self.entities[name]["_accepted"] = True
 
     # ------------------------------------------------------------ constraints
     def _operand(self, left: str):
@@ -540,8 +561,8 @@ def round_trip(rows_by_act: dict[str, list[dict]], g: Graph, base_iri: str = DEF
 
 # ------------------------------------------------------------------------------------------------- driver
 def build(celexes: list[str], gold_dir: Path, enrichment_dir: Path, source_dir: Path | None = None,
-          base_iri: str = DEFAULT_BASE_IRI) -> dict:
-    b = GoldBuilder(base_iri)
+          base_iri: str = DEFAULT_BASE_IRI, typing_accepted: set[str] | frozenset[str] = frozenset()) -> dict:
+    b = GoldBuilder(base_iri, typing_accepted=typing_accepted)
     rows_by_act, texts, checks = {}, {}, {}
     for celex in celexes:
         rows = read_gold(gold_dir, celex)
@@ -563,6 +584,7 @@ def coverage_rows(result: dict) -> list[dict]:
         nf = [n for n in b.nonfit if n.CELEX == celex]
         ents = {n for n, e in b.entities.items() if e["_celex"] == celex}
         out.append({"CELEX": celex, **st, "entities_defined": len(ents),
+                    "typing_accepted": celex in b.typing_accepted,
                     **{f"nonfit_{c}": sum(n.category == c for n in nf) for c in NONFIT_CATEGORIES},
                     "nonfit_total": len(nf)})
     return out
@@ -576,11 +598,16 @@ def main() -> None:
     ap.add_argument("--gold-dir", required=True)
     ap.add_argument("--enrichment-dir", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--typing-accepted", nargs="*", default=[], metavar="CELEX",
+                    help="acts whose entity typing a human has checked; their typing goes into the accepted graph")
     ap.add_argument("--no-reasoner", action="store_true")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    res = build(a.celex, Path(a.gold_dir), Path(a.enrichment_dir))
+    unknown = set(a.typing_accepted) - set(a.celex)
+    if unknown:
+        ap.error(f"--typing-accepted names acts that are not built: {sorted(unknown)}")
+    res = build(a.celex, Path(a.gold_dir), Path(a.enrichment_dir), typing_accepted=set(a.typing_accepted))
     b: GoldBuilder = res["builder"]
     schema = schema_graph()
     schema.serialize(out / "l0_schema.ttl", format="turtle")
@@ -592,7 +619,10 @@ def main() -> None:
         w = csv.DictWriter(fh, fieldnames=list(cov[0]))
         w.writeheader()
         w.writerows(cov)
-    report = {"round_trip": res["round_trip"], "enrichment_checks": res["enrichment_checks"],
+    report = {"typing_accepted": sorted(b.typing_accepted),
+              "entities": {"accepted": sum(e["_accepted"] for e in b.entities.values()),
+                           "candidate": sum(not e["_accepted"] for e in b.entities.values())},
+              "round_trip": res["round_trip"], "enrichment_checks": res["enrichment_checks"],
               "entity_conflicts": b.entity_conflicts, "coverage": cov, "validation": {}}
     for name, graphs in (("accepted", [b.accepted]), ("accepted_plus_candidates", [b.accepted, b.candidates])):
         g = schema_graph()

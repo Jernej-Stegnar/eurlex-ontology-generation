@@ -182,6 +182,36 @@ def test_entities_and_inferred_bearers_are_candidates(built):
     assert built.entity_conflicts == []          # MemberState defined the same way in both acts
 
 
+def test_checked_typing_goes_into_the_accepted_graph():
+    b = GoldBuilder(typing_accepted={"32018R1300"})
+    b.add_act("32014R0833", R0833, E0833, ACT_TEXT)     # unchecked act first: its typing starts as candidate
+    b.add_act("32018R1300", R1300, E1300, ACT_TEXT)
+    # only in the unchecked act -> candidate
+    assert (ENT.CompetentAuthority, EO.status, Literal("candidate")) in b.candidates
+    assert (ENT.CompetentAuthority, None, None) not in b.accepted
+    # only in the checked act -> accepted
+    assert (ENT.Importer, EO.status, Literal("accepted")) in b.accepted
+    assert (ENT.Importer, None, None) not in b.candidates
+    # in both, same typing: promoted out of the candidate file, one status only
+    assert (ENT.MemberState, EO.status, Literal("accepted")) in b.accepted
+    assert (ENT.MemberState, None, None) not in b.candidates
+    assert len(list(b.accepted.objects(ENT.MemberState, EO.status))) == 1
+    # inferred bearers stay candidates whatever the act's typing status
+    assert (POL["rule/32018R1300-004"], ODRL.assignee, ENT.Importer) in b.candidates
+    assert (POL["rule/32018R1300-004"], ODRL.assignee, None) not in b.accepted
+
+
+def test_conflicting_typing_is_never_promoted():
+    e1300 = {**E1300, "entities": [dict(x, upper="PublicAuthority") if x["name"] == "MemberState" else x
+                                   for x in E1300["entities"]]}
+    b = GoldBuilder(typing_accepted={"32018R1300"})
+    b.add_act("32014R0833", R0833, E0833, ACT_TEXT)
+    b.add_act("32018R1300", R1300, e1300, ACT_TEXT)
+    assert (ENT.MemberState, EO.status, Literal("candidate")) in b.candidates
+    assert (ENT.MemberState, RDF.type, None) not in b.accepted
+    assert len(b.entity_conflicts) == 1
+
+
 def test_round_trip_keeps_text_and_lists_lost_flags(built):
     rows = {"32014R0833": R0833, "32018R1300": R1300}
     rt = round_trip(rows, built.accepted)
