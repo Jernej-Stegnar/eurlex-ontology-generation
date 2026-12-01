@@ -334,6 +334,75 @@ def test_shapes_catch_faults(built, fault, message):
     assert any(message in m for m in found), found
 
 
+LINK_TEXT = ACT_TEXT + " Member States such as Croatia; importers of dairy products; Annex I to this Regulation"
+
+
+def _linked(links, accepted=True, extra_entities=()):
+    b = GoldBuilder(typing_accepted={"32014R0833", "32018R1300"})
+    b.add_act("32014R0833", R0833, E0833, ACT_TEXT)
+    b.add_act("32018R1300", R1300, E1300, ACT_TEXT)
+    b.add_links("32018R1300", {"new_entities": list(extra_entities), "links": links}, accepted, LINK_TEXT)
+    b.finish_links()
+    return b
+
+
+def _link(rel, child, parent=None, celex=None, ev="Member States"):
+    return {"relation": rel, "child": child, "parent": parent, "celex": celex, "evidence": ev, "basis": "test"}
+
+
+def test_links_are_written_with_their_quote_and_guards_drop_bad_ones():
+    croatia = {"name": "Croatia", "label": "Croatia", "kind": "individual", "upper": "Country", "evidence": "Croatia"}
+    b = _linked([
+        _link("type", "Croatia", "MemberState", ev="Member States such as Croatia"),               # kept
+        _link("sameAsAct", "Regulation_EC_2535_2001", celex="32001R2535", ev="Regulation (EC) No 2535/2001"),  # kept
+        _link("subClassOf", "Importer", "DairyProduct", ev="importers of dairy products"),        # Party vs Asset
+        _link("subClassOf", "DairyProduct", "Importer", ev="not in the text"),                    # not verbatim
+        _link("partOf", "Regulation_EC_2535_2001", "Regulation_EC_2535_2001", ev="Annex I"),      # self-link
+        _link("subClassOf", "Ghost", "MemberState"),                                              # unknown entity
+    ], extra_entities=[croatia])
+    g = b.accepted
+    assert (ENT.Croatia, RDF.type, ENT.MemberState) in g
+    from rdflib.namespace import OWL, SKOS
+    assert (ENT.Regulation_EC_2535_2001, SKOS.exactMatch, CELEX["32001R2535"]) in g
+    ax = [a for a in g.subjects(OWL.annotatedSource, ENT.Croatia)]
+    assert len(ax) == 1 and g.value(ax[0], EO.quote) == Literal("Member States such as Croatia")
+    whys = sorted(d["why"] for d in b.link_report["dropped"])
+    assert len(whys) == 4 and any("core types" in w for w in whys) and any("verbatim" in w for w in whys)
+    assert (ENT.Importer, None, ENT.DairyProduct) not in g
+
+
+def test_subclass_cycle_is_dropped_and_partof_stays_candidate():
+    cls = lambda n, up: {"name": n, "label": n, "kind": "class", "upper": up, "evidence": "Member States"}
+    b = _linked([_link("subClassOf", "A1", "B1"), _link("subClassOf", "B1", "A1"),
+                 _link("subClassOf", "A1", "C1"),
+                 _link("partOf", "CompetentAuthority", "MemberState")],
+                extra_entities=[cls("A1", "Resource"), cls("B1", "Resource"), cls("C1", "Resource")])
+    from rdflib.namespace import DCTERMS, RDFS
+    assert (ENT.A1, RDFS.subClassOf, ENT.B1) not in b.accepted and (ENT.B1, RDFS.subClassOf, ENT.A1) not in b.accepted
+    assert (ENT.A1, RDFS.subClassOf, ENT.C1) in b.accepted
+    assert sum("cycle" in d["why"] for d in b.link_report["dropped"]) == 2
+    assert (ENT.CompetentAuthority, DCTERMS.isPartOf, ENT.MemberState) in b.candidates   # no approved term yet
+    assert (ENT.CompetentAuthority, DCTERMS.isPartOf, None) not in b.accepted
+
+
+def test_unchecked_links_go_to_the_candidate_graph():
+    from rdflib.namespace import RDFS
+    b = _linked([_link("subClassOf", "Importer", "MemberState", ev="Member States")], accepted=False)
+    assert (ENT.Importer, RDFS.subClassOf, ENT.MemberState) in b.candidates
+    assert (ENT.Importer, RDFS.subClassOf, ENT.MemberState) not in b.accepted
+
+
+@pytest.mark.skipif(not HAS_JAVA, reason="HermiT needs Java")
+def test_links_keep_the_graph_valid_and_consistent():
+    croatia = {"name": "Croatia", "label": "Croatia", "kind": "individual", "upper": "Country", "evidence": "Croatia"}
+    b = _linked([_link("type", "Croatia", "MemberState", ev="Member States such as Croatia"),
+                 _link("sameAsAct", "Regulation_EC_2535_2001", celex="32001R2535", ev="Regulation (EC) No 2535/2001")],
+                extra_entities=[croatia])
+    v = validate(full(b), reasoner=True)
+    assert v["violations"] == 0, v["project_shapes"]["results"]
+    assert v["hermit"]["consistent"] is True
+
+
 @pytest.mark.skipif(not HAS_JAVA, reason="HermiT needs Java")
 def test_hermit_consistent_and_catches_self_override(built):
     g = full(built)

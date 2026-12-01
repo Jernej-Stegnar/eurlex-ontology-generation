@@ -15,18 +15,20 @@ Outputs
 
 Usage (from the project folder):
   uv run python -m eurlex_ontology_generation.ontology_build.gold --gold-dir DIR --enrichment-dir DIR \
-      --out DIR [--typing-accepted 32014R0833,32018R1300] 32014R0833 32018R1300 ...
+      --out DIR [--typing-accepted 32014R0833,32018R1300] [--links-dir DIR --links-accepted CELEX,...] \
+      32014R0833 32018R1300 ...
 """
 from __future__ import annotations
 
 import argparse
+import collections
 import csv
 import json
 import re
 from pathlib import Path
 
 from rdflib import BNode, Graph, Literal, URIRef
-from rdflib.namespace import OWL, RDF, RDFS, XSD
+from rdflib.namespace import OWL, RDF, RDFS, SKOS, XSD
 
 from ..nonfit.record import CATEGORIES as NONFIT_CATEGORIES
 from ..nonfit.record import NonFitRecord, is_anchored, norm, write_jsonl
@@ -42,6 +44,7 @@ OPERATIONS = {"J", "R", "A", "DEL", "M"}
 VALIDITY_KINDS = {"entryIntoForce", "application", "endOfValidity"}
 NUMERIC = {"payAmount", "percentage", "count", "elapsedTime"}
 NESTED_RULE_PREFIX = "Nested rule, not a constraint: "
+LINK_RELATIONS = {"subClassOf", "type", "partOf", "sameAsAct"}
 UNITS = {"t": QUDT_UNIT.TONNE, "tonne": QUDT_UNIT.TONNE, "tonnes": QUDT_UNIT.TONNE, "kg": QUDT_UNIT["KiloGM"],
          "kilogrammes": QUDT_UNIT["KiloGM"], "day": QUDT_UNIT.DAY, "days": QUDT_UNIT.DAY,
          "month": QUDT_UNIT.MO, "months": QUDT_UNIT.MO, "year": QUDT_UNIT.YR, "years": QUDT_UNIT.YR}
@@ -164,6 +167,8 @@ class GoldBuilder:
         self.entities: dict[str, dict] = {}       # name -> entity spec (first definition wins)
         self.entity_conflicts: list[str] = []
         self.stats: dict[str, dict] = {}
+        self.links: list[dict] = []               # L1b links collected per act, emitted by finish_links()
+        self.link_report: dict = {}
 
     # -------------------------------------------------------------------- IRIs
     def rule_iri(self, gold_id: str) -> URIRef:
@@ -186,12 +191,14 @@ class GoldBuilder:
                                         linked_rule_ids=[g["gold_id"]], suggested_term=suggested))
 
     # --------------------------------------------------------------- entities
-    def add_entities(self, celex: str, specs: list[dict]) -> None:
+    def add_entities(self, celex: str, specs: list[dict], checked: bool | None = None) -> None:
         """Typing of each entity, written once (first definition wins). It goes into the accepted graph when the act is
-        in `typing_accepted`; an entity first written as a candidate moves to the accepted graph when a later checked
-        act defines it the same way (same kind and upper class). A conflicting definition is listed, never promoted."""
+        in `typing_accepted` (or `checked` says so); an entity first written as a candidate moves to the accepted graph
+        when a later checked act defines it the same way (same kind and upper class). A conflicting definition is
+        listed, never promoted."""
         eo = self.eo
-        checked = celex in self.typing_accepted
+        if checked is None:
+            checked = celex in self.typing_accepted
         for e in specs:
             name = e.get("name")
             if not name:
@@ -232,6 +239,107 @@ class GoldBuilder:
                 self.accepted.add((node, p, o))
         self.accepted.add((node, self.eo.status, Literal("accepted")))
         self.entities[name]["_accepted"] = True
+
+    # ------------------------------------------------------------- L1b links
+    def add_links(self, celex: str, spec: dict, accepted: bool, act_text: str = "") -> None:
+        """Entity-to-entity links of one act (spec: runs/2026-12-01_t17-l1-gold-all/LINKS_SPEC.md). New parent entities
+        are typed at once; the links are collected and written by finish_links(), after every act is in, so that
+        guards (cycles across acts) see all of them."""
+        self.add_entities(celex, spec.get("new_entities", []), checked=accepted)
+        text_n = norm(act_text)
+        for ln in spec.get("links", []):
+            self.links.append({**ln, "_celex": celex, "_accepted": accepted,
+                               "_verbatim": bool(ln.get("evidence")) and norm(ln["evidence"]) in text_n})
+
+    def _link_problem(self, ln: dict) -> str | None:
+        rel, c, p = ln.get("relation"), self.entities.get(ln.get("child") or ""), self.entities.get(ln.get("parent") or "")
+        if rel not in LINK_RELATIONS:
+            return f"relation {rel!r}"
+        if not c:
+            return f"child {ln.get('child')!r} is not an entity"
+        if not ln["_verbatim"]:
+            return "evidence is not verbatim in the act text"
+        if rel == "sameAsAct":
+            if c.get("kind") != "individual" or c.get("upper") != "LegalAct":
+                return "sameAsAct child is not a LegalAct individual"
+            return None if re.fullmatch(r"[1-9]\d{4}[A-Z]{1,2}\d{4}", str(ln.get("celex") or "")) else f"celex {ln.get('celex')!r}"
+        if not p:
+            return f"parent {ln.get('parent')!r} is not an entity"
+        if ln["child"] == ln["parent"]:
+            return "self-link"
+        if rel in ("subClassOf", "type"):
+            want = "class" if rel == "subClassOf" else "individual"
+            if c.get("kind") != want or p.get("kind") != "class":
+                return f"{rel} needs a {want} child and a class parent"
+            if self.vocab.core_type_of(c.get("upper")) != self.vocab.core_type_of(p.get("upper")):
+                return "child and parent have different core types (Party / Asset / LegalExtension are disjoint)"
+        return None
+
+    def finish_links(self) -> dict:
+        """Write the collected links. Guards drop: unknown entities, non-verbatim evidence, wrong kinds, cross-core-type
+        subClassOf / type (unsatisfiable under the disjoint core classes), self-links, duplicates and every subClassOf on
+        a cycle (contradicting links: none is trusted). partOf has no approved term yet (T16 card): it is written with
+        dcterms:isPartOf to the candidate graph only. Each written link carries an owl:Axiom annotation with its quote,
+        so checked structure can be told from the upper-class scaffolding."""
+        from rdflib.namespace import DCTERMS
+        eo = self.eo
+        kept, dropped, seen = [], [], set()
+        for ln in self.links:
+            why = self._link_problem(ln)
+            key = (ln.get("relation"), ln.get("child"), ln.get("parent") or ln.get("celex"))
+            if not why and key in seen:
+                why = "duplicate"
+            seen.add(key)
+            (dropped if why else kept).append({**ln, "_why": why} if why else ln)
+        # cycles among subClassOf links
+        edges = collections.defaultdict(set)
+        for ln in kept:
+            if ln["relation"] == "subClassOf":
+                edges[ln["child"]].add(ln["parent"])
+
+        def reaches(a, b, seen_=None):
+            seen_ = seen_ or set()
+            if a == b:
+                return True
+            seen_.add(a)
+            return any(reaches(n, b, seen_) for n in edges.get(a, ()) if n not in seen_)
+        on_cycle = {(ln["child"], ln["parent"]) for ln in kept
+                    if ln["relation"] == "subClassOf" and reaches(ln["parent"], ln["child"])}
+        final = []
+        for ln in kept:
+            if ln["relation"] == "subClassOf" and (ln["child"], ln["parent"]) in on_cycle:
+                dropped.append({**ln, "_why": "on a subClassOf cycle"})
+            else:
+                final.append(ln)
+        counts = collections.Counter()
+        for ln in final:
+            rel, c = ln["relation"], self.ent_iri(ln["child"])
+            g = self.accepted if (ln["_accepted"] and rel != "partOf") else self.candidates
+            if rel == "sameAsAct":
+                # skos:exactMatch, as the project shapes expect for authority IRIs (owl:sameAs is kept for Wikidata)
+                prop, obj = SKOS.exactMatch, CELEX[ln["celex"]]
+                g.add((obj, RDF.type, OWL.NamedIndividual))
+            else:
+                prop, obj = {"subClassOf": RDFS.subClassOf, "type": RDF.type, "partOf": DCTERMS.isPartOf}[rel], \
+                    self.ent_iri(ln["parent"])
+            g.add((c, prop, obj))
+            ax = BNode()
+            for t in ((ax, RDF.type, OWL.Axiom), (ax, OWL.annotatedSource, c), (ax, OWL.annotatedProperty, prop),
+                      (ax, OWL.annotatedTarget, obj), (ax, eo.source, Literal("gold-link")),
+                      (ax, eo.quote, Literal(ln.get("evidence", ""))),
+                      (ax, eo.status, Literal("accepted" if g is self.accepted else "candidate"))):
+                g.add(t)
+            basis = ln.get("basis") or ""
+            if ln.get("from_hint"):
+                basis += "; proposed by the T13 hierarchy classifier, confirmed against the act text"
+            if basis:
+                g.add((ax, RDFS.comment, Literal(basis.strip("; "))))
+            counts[(rel, "accepted" if g is self.accepted else "candidate")] += 1
+        self.link_report = {
+            "written": {f"{r}/{s}": n for (r, s), n in sorted(counts.items())},
+            "dropped": [{"celex": d["_celex"], "relation": d.get("relation"), "child": d.get("child"),
+                         "parent": d.get("parent") or d.get("celex"), "why": d["_why"]} for d in dropped]}
+        return self.link_report
 
     # ------------------------------------------------------------ constraints
     def _operand(self, left: str):
@@ -568,7 +676,8 @@ def round_trip(rows_by_act: dict[str, list[dict]], g: Graph, base_iri: str = DEF
 
 # ------------------------------------------------------------------------------------------------- driver
 def build(celexes: list[str], gold_dir: Path, enrichment_dir: Path, source_dir: Path | None = None,
-          base_iri: str = DEFAULT_BASE_IRI, typing_accepted: set[str] | frozenset[str] = frozenset()) -> dict:
+          base_iri: str = DEFAULT_BASE_IRI, typing_accepted: set[str] | frozenset[str] = frozenset(),
+          links_dir: Path | None = None, links_accepted: set[str] | frozenset[str] = frozenset()) -> dict:
     b = GoldBuilder(base_iri, typing_accepted=typing_accepted)
     rows_by_act, texts, checks = {}, {}, {}
     for celex in celexes:
@@ -579,6 +688,12 @@ def build(celexes: list[str], gold_dir: Path, enrichment_dir: Path, source_dir: 
         rows_by_act[celex], texts[celex] = rows, text
         checks[celex] = check_enrichment(rows, enr, text, b.vocab)
         b.add_act(celex, rows, enr, text)
+    if links_dir:     # L1b: after all acts, so a link may point at an entity another act defines
+        for celex in celexes:
+            p = Path(links_dir) / f"{celex}.json"
+            if p.exists():
+                b.add_links(celex, json.loads(p.read_text(encoding="utf-8")), celex in links_accepted, texts[celex])
+        b.finish_links()
     rt = round_trip(rows_by_act, b.accepted, base_iri)
     b.log_lost_flags(rows_by_act, rt, texts)
     return {"builder": b, "round_trip": rt, "enrichment_checks": checks, "rows_by_act": rows_by_act}
@@ -609,14 +724,20 @@ def main() -> None:
                     type=lambda s: [x.strip() for x in s.split(",") if x.strip()],
                     help="comma-separated acts whose entity typing a human has checked; their typing goes into the "
                          "accepted graph")
+    ap.add_argument("--links-dir", default=None, help="L1b entity links, one <CELEX>.json per act (optional)")
+    ap.add_argument("--links-accepted", default=[], metavar="CELEX,CELEX",
+                    type=lambda s: [x.strip() for x in s.split(",") if x.strip()],
+                    help="comma-separated acts whose links a human has checked; their links go into the accepted graph")
     ap.add_argument("--no-reasoner", action="store_true")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    unknown = set(a.typing_accepted) - set(a.celex)
-    if unknown:
-        ap.error(f"--typing-accepted names acts that are not built: {sorted(unknown)}")
-    res = build(a.celex, Path(a.gold_dir), Path(a.enrichment_dir), typing_accepted=set(a.typing_accepted))
+    for flag, acts in (("--typing-accepted", a.typing_accepted), ("--links-accepted", a.links_accepted)):
+        unknown = set(acts) - set(a.celex)
+        if unknown:
+            ap.error(f"{flag} names acts that are not built: {sorted(unknown)}")
+    res = build(a.celex, Path(a.gold_dir), Path(a.enrichment_dir), typing_accepted=set(a.typing_accepted),
+                links_dir=Path(a.links_dir) if a.links_dir else None, links_accepted=set(a.links_accepted))
     b: GoldBuilder = res["builder"]
     schema = schema_graph()
     schema.serialize(out / "l0_schema.ttl", format="turtle")
@@ -632,7 +753,8 @@ def main() -> None:
               "entities": {"accepted": sum(e["_accepted"] for e in b.entities.values()),
                            "candidate": sum(not e["_accepted"] for e in b.entities.values())},
               "round_trip": res["round_trip"], "enrichment_checks": res["enrichment_checks"],
-              "entity_conflicts": b.entity_conflicts, "coverage": cov, "validation": {}}
+              "entity_conflicts": b.entity_conflicts, "coverage": cov,
+              "links": {"accepted_acts": sorted(a.links_accepted), **b.link_report}, "validation": {}}
     for name, graphs in (("accepted", [b.accepted]), ("accepted_plus_candidates", [b.accepted, b.candidates])):
         g = schema_graph()
         for part in graphs:
