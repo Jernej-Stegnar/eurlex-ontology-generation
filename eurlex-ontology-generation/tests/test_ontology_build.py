@@ -201,6 +201,19 @@ def test_checked_typing_goes_into_the_accepted_graph():
     assert (POL["rule/32018R1300-004"], ODRL.assignee, None) not in b.accepted
 
 
+def test_nested_rule_piece_is_not_a_constraint_but_round_trips():
+    import copy
+    e = copy.deepcopy(E0833)
+    row = next(r for r in e["rows"] if r["gold_id"] == "32014R0833-027")
+    row["constraints"][0] = {"text": row["constraints"][0]["text"], "form": "nested_rule", "items": []}
+    b = GoldBuilder()
+    b.add_act("32014R0833", R0833, e, ACT_TEXT)
+    node = POL["rule/32014R0833-027"]
+    assert list(b.accepted.objects(node, ODRL.constraint)) == []          # does not narrow the rule
+    rt = round_trip({"32014R0833": R0833}, b.accepted)
+    assert "constraints" not in rt["rows"]["32014R0833-027"]["lost"]      # wording still reads back
+
+
 def test_conflicting_typing_is_never_promoted():
     e1300 = {**E1300, "entities": [dict(x, upper="PublicAuthority") if x["name"] == "MemberState" else x
                                    for x in E1300["entities"]]}

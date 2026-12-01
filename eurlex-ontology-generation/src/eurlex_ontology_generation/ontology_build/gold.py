@@ -41,6 +41,7 @@ FLAGS = ("exception", "nested_condition", "sanction", "amendment", "validity")
 OPERATIONS = {"J", "R", "A", "DEL", "M"}
 VALIDITY_KINDS = {"entryIntoForce", "application", "endOfValidity"}
 NUMERIC = {"payAmount", "percentage", "count", "elapsedTime"}
+NESTED_RULE_PREFIX = "Nested rule, not a constraint: "
 UNITS = {"t": QUDT_UNIT.TONNE, "tonne": QUDT_UNIT.TONNE, "tonnes": QUDT_UNIT.TONNE, "kg": QUDT_UNIT["KiloGM"],
          "kilogrammes": QUDT_UNIT["KiloGM"], "day": QUDT_UNIT.DAY, "days": QUDT_UNIT.DAY,
          "month": QUDT_UNIT.MO, "months": QUDT_UNIT.MO, "year": QUDT_UNIT.YR, "years": QUDT_UNIT.YR}
@@ -302,12 +303,16 @@ class GoldBuilder:
                     continue
                 form = "all_of"    # a lone single-item alternative is just a constraint
             i += 1
-            if form == "any_of" and len(items) >= 2:
+            if form == "nested_rule":
+                # a rule of its own (an example, a deeming rule, a duty inside a condition): as an odrl:constraint it
+                # would narrow the rule, so only its wording is kept; the enrichment logs it as a non-fit
+                g.add((node, RDFS.comment, Literal(NESTED_RULE_PREFIX + piece)))
+            elif form == "any_of" and len(items) >= 2:
                 self._logical_or(node, [self._constraint(g, it, None) for it in items], piece)
-            elif items and form != "nested_rule":
+            elif items:
                 for it in items:
                     g.add((node, ODRL.constraint, self._constraint(g, it, piece)))
-            else:   # nested rule or untyped piece: keep the wording as a free-text condition
+            else:   # untyped piece: keep the wording as a free-text condition
                 g.add((node, ODRL.constraint, self._constraint(g, {"left": "condition", "op": "eq", "value": piece}, piece)))
 
     # --------------------------------------------------------------- one act
@@ -498,8 +503,10 @@ def read_back(g: Graph, base_iri: str = DEFAULT_BASE_IRI) -> dict[str, dict]:
                         row["constraints"].add(str(g.value(m, RDFS.label)))
             if g.value(c, ODRL.leftOperand) in (ODRL.dateTime, ODRL.elapsedTime):
                 row["flags"].add("validity")
-        for p in g.objects(node, RDFS.comment):       # fact rows keep their constraint wording here
-            if (node, RDF.type, eo.ValidityStatement) in g or (node, RDF.type, eo.Amendment) in g:
+        for p in g.objects(node, RDFS.comment):       # fact rows and nested rules keep their constraint wording here
+            if str(p).startswith(NESTED_RULE_PREFIX):
+                row["constraints"].add(str(p)[len(NESTED_RULE_PREFIX):])
+            elif (node, RDF.type, eo.ValidityStatement) in g or (node, RDF.type, eo.Amendment) in g:
                 row["constraints"].add(str(p))
         for o in g.objects(node, eo.overrides):
             row["exception_of"].add(str(g.value(o, eo.goldId) or o))
