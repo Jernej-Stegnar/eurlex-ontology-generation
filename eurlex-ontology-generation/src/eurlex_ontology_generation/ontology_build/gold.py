@@ -15,7 +15,7 @@ Outputs
 
 Usage (from the project folder):
   uv run python -m eurlex_ontology_generation.ontology_build.gold --gold-dir DIR --enrichment-dir DIR \
-      --out DIR [--typing-accepted 32014R0833 32018R1300] 32014R0833 32018R1300 ...
+      --out DIR [--typing-accepted 32014R0833,32018R1300] 32014R0833 32018R1300 ...
 """
 from __future__ import annotations
 
@@ -598,8 +598,10 @@ def main() -> None:
     ap.add_argument("--gold-dir", required=True)
     ap.add_argument("--enrichment-dir", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--typing-accepted", nargs="*", default=[], metavar="CELEX",
-                    help="acts whose entity typing a human has checked; their typing goes into the accepted graph")
+    ap.add_argument("--typing-accepted", default=[], metavar="CELEX,CELEX",
+                    type=lambda s: [x.strip() for x in s.split(",") if x.strip()],
+                    help="comma-separated acts whose entity typing a human has checked; their typing goes into the "
+                         "accepted graph")
     ap.add_argument("--no-reasoner", action="store_true")
     a = ap.parse_args()
     out = Path(a.out)
