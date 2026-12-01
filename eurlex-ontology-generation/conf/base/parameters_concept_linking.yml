@@ -52,6 +52,15 @@ concept_linking:
       scheme: http://publications.europa.eu/resource/authority/corporate-body
       skos_file: null
   k: 8                    # candidates shown to the LLM
+
+  # Which links are applied without a person (status applied). Every other link (an
+  # LLM choice: relik_llm, retriever_llm; a label lookup: wikidata_label; any
+  # closeMatch) is pending: kept on the entity as pending_links, not exported, until
+  # a person confirms it (curation decision accept_link) or gives another (set_link).
+  # Only applied or confirmed identifiers merge entities (utils/entity_identity.py).
+  policy:
+    apply_methods: [gazetteer, label_exact, relik_exact]
+    apply_relations: [exact]
   prior_bonus: 0.05       # score bonus for candidates among the act's EUROVOC descriptors
 
   # LLM that chooses exact / close / none among the candidates

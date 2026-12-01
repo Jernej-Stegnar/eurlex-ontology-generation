@@ -77,6 +77,10 @@ Always name the pipeline: a bare `kedro run` runs every pipeline, including all 
    uv run --extra linking python scripts/link_concepts.py link --apply # after every merge
    ```
    `--apply` re-runs refinement and export, so the links reach the refined JSON and the Turtle.
+   Only links that compare names (gazetteer, exact label, ReLiK span equal to the name) are
+   applied; links an LLM chose stay pending until a person accepts them (`accept_link`). With
+   the links, the refinement merges spellings of one entity and lists the uncertain ones in
+   `data/08_reporting/entity_candidates.json`.
    Without ReLiK: `link --no-relik --apply` (exact Wikidata labels). Settings:
    `conf/base/parameters_concept_linking.yml`.
 

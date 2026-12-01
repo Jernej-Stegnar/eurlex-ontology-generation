@@ -25,6 +25,19 @@ Two targets, two methods:
 The gazetteer stays first: a concept typed by it keeps its Wikidata QID / EU IRI.
 Every link records `method` and `confidence`, so the evaluation can report
 precision per method.
+
+Link status (second supervisor feedback, e). Every link gets a `status` from the
+policy (`concept_linking.policy`): `applied` for the methods that compare names
+(gazetteer, exact label, ReLiK span equal to the name) with relation exact,
+`pending` for everything an LLM chose and for every closeMatch. The refinement
+applies only applied links and the ones a person confirmed (curation decisions
+`accept_link`, `set_link`; `reject_link` removes one); pending links wait on the
+entity as `pending_links` and are not exported. Only applied or confirmed
+identifiers count for merging entities that share them (utils/entity_identity.py).
+
+A link applied in an earlier run is not read back as a fact: the linker relinks
+every concept whose identifier came from a link (`link_method`); only gazetteer
+identifiers are kept as they are.
 """
 from __future__ import annotations
 
@@ -60,6 +73,23 @@ Encoder = Callable[[list[str]], np.ndarray]          # texts -> (n, d) vectors
 Annotator = Callable[[str, list[str]], list[dict]]   # (text, candidate titles) -> [{start, end, text, title}]
 Chooser = Callable[[dict, list[dict]], "LinkDecision | None"]
 CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1}
+# Which links are applied without a person (status `applied`); the rest are `pending`.
+DEFAULT_LINK_POLICY = {"apply_methods": ["gazetteer", "label_exact", "relik_exact"],
+                       "apply_relations": ["exact"]}
+LINK_TARGETS = ("wikidata", "eurovoc")
+STATUS_RANK = {"manual": 4, "confirmed": 3, "applied": 2, "pending": 1}
+
+
+def link_status(link: dict | None, policy: dict | None = None) -> str | None:
+    """`applied` or `pending` for a link of the links file (its own `status` if set)."""
+    if not link:
+        return None
+    if link.get("status"):
+        return link["status"]
+    policy = policy or DEFAULT_LINK_POLICY
+    ok = (link.get("method") in policy.get("apply_methods", [])
+          and link.get("relation", "exact") in policy.get("apply_relations", ["exact"]))
+    return "applied" if ok else "pending"
 
 
 # ---------------------------------------------------------------- vocabularies
@@ -524,8 +554,9 @@ class ConceptLinker:
                  qids: Callable[[list[str]], dict[str, str | None]] | None = None,
                  choose: Chooser | None = None, act_descriptors: dict[str, list[str]] | None = None,
                  wikidata_label_lookup: Callable[[str], dict | None] | None = None,
-                 k: int = 8, prior_bonus: float = 0.05):
+                 k: int = 8, prior_bonus: float = 0.05, policy: dict | None = None):
         self.index, self.encode, self.qids, self.choose = index, encode, qids, choose
+        self.policy = policy or DEFAULT_LINK_POLICY
         self.descriptors = {c: [d.strip() for d in ds if d.strip()] for c, ds in (act_descriptors or {}).items()}
         self.wikidata_label_lookup = wikidata_label_lookup
         self.k, self.prior_bonus = k, prior_bonus
@@ -540,9 +571,13 @@ class ConceptLinker:
     # ------------------------------------------------------------ Wikidata
     def wikidata(self, entity: dict, chunk_texts: dict[str, str],
                  spans_of: dict[str, list[dict]] | None) -> dict | None:
-        if entity.get("wikidata"):
-            return {"id": entity["wikidata"], "relation": "exact", "method": "gazetteer"
-                    if entity.get("type_source") == "gazetteer" else "existing", "confidence": "high"}
+        # an identifier that came from a link of an earlier run is linked again, not
+        # promoted to a fact; one from the gazetteer (or the typing step) is kept
+        from_link = bool((entity.get("link_method") or {}).get("wikidata"))
+        if entity.get("wikidata") and entity.get("type_source") == "gazetteer":
+            return {"id": entity["wikidata"], "relation": "exact", "method": "gazetteer", "confidence": "high"}
+        if entity.get("wikidata") and not from_link:
+            return {"id": entity["wikidata"], "relation": "exact", "method": "existing", "confidence": "medium"}
         names = _names(entity)
         keys = {group_key("class", n) for n in names}
         heads = {_head(n) for n in names} - {""}
@@ -635,14 +670,23 @@ class ConceptLinker:
                 entity = {**e, "kind": kind, "is_a": e.get("is_a") or e.get("instance_of")}
                 wd = self.wikidata(entity, chunk_texts, spans_of)
                 ev, cands = self.eurovoc(entity)
-                concepts[e["name"]] = {"kind": kind, "wikidata": wd, "eurovoc": ev,
+                for link in (wd, ev):
+                    if link:
+                        link["status"] = link_status(link, self.policy)
+                concepts[e["name"]] = {"kind": kind, "type": e.get("type"), "wikidata": wd, "eurovoc": ev,
                                        "eurovoc_candidates": cands[:3]}
                 for target, link in (("wikidata", wd), ("eurovoc", ev)):
                     self.stats[f"{target}:{link['method'] if link else 'none'}"] += 1
+                    if link:
+                        self.stats[f"status:{link['status']}"] += 1
         linked = sum(1 for c in concepts.values() if c["wikidata"] or c["eurovoc"])
+        applied = sum(1 for c in concepts.values()
+                      if any((c[t] or {}).get("status") == "applied" for t in LINK_TARGETS))
         return {"concepts": concepts,
                 "stats": {"concepts": len(concepts), "linked": linked,
                           "linked_share": round(linked / len(concepts), 4) if concepts else 0.0,
+                          "applied": applied,
+                          "applied_share": round(applied / len(concepts), 4) if concepts else 0.0,
                           **dict(sorted(self.stats.items()))}}
 
 
@@ -654,35 +698,79 @@ def load_links(path: str | None) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8")).get("concepts", {})
 
 
-def apply_links(record: dict, links: dict) -> list[dict]:
-    """Copy the links of `record['name']` onto a refined entity; returns change events.
-    Gazetteer identifiers already on the record are kept."""
-    link = links.get(record["name"])
-    if not link:
-        return []
-    events, methods, confidences = [], {}, []
-    wd, ev = link.get("wikidata"), link.get("eurovoc")
-    if wd:
-        if not record.get("wikidata"):
-            record["wikidata"] = wd["id"]
-            events.append(change("concept_linked", f"wikidata {wd['method']}",
-                                 actor="llm_reviewer" if wd["method"].endswith("_llm") else "normalizer",
-                                 target=class_target(record["name"]) + ".wikidata", after=wd["id"]))
-        if record["wikidata"] == wd["id"]:
-            record["wikidata_relation"] = wd.get("relation", "exact")
-            methods["wikidata"] = wd["method"]
-            confidences.append(wd.get("confidence", "low"))
-    if ev and ev["method"] != "gazetteer":
-        record["eurovoc"] = {k: ev[k] for k in ("id", "label", "relation", "source") if ev.get(k)}
-        events.append(change("concept_linked", f"eurovoc {ev['method']}",
-                             actor="llm_reviewer" if ev["method"].endswith("_llm") else "normalizer",
-                             target=class_target(record["name"]) + ".eurovoc", after=ev["id"]))
-    if ev:
-        methods["eurovoc"] = ev["method"]
-        confidences.append(ev.get("confidence", "low"))
+def link_decisions(curation: list[dict] | None) -> dict[tuple[str, str], dict]:
+    """(entity, target) -> the last accepted link decision (accept_link, reject_link,
+    set_link) for it."""
+    out: dict[tuple[str, str], dict] = {}
+    for d in curation or []:
+        if d.get("type") in ("accept_link", "reject_link", "set_link") and d.get("entity") and d.get("target"):
+            out[(d["entity"], d["target"])] = d
+    return out
+
+
+def effective_link(names: list[str], target: str, links: dict,
+                   decisions: dict[tuple[str, str], dict] | None = None) -> dict | None:
+    """The link of `target` for an entity known under `names` (its name first, then the
+    names merged into it), with its status after the decisions of a person:
+    `manual` (set_link), `confirmed` (accept_link of a pending link), `applied`,
+    `pending`; a rejected link is None. With several names the best status wins."""
+    decisions = decisions or {}
+    best = None
+    for name in names:
+        d = decisions.get((name, target))
+        if d and d["type"] == "set_link":
+            return {"id": d["link_id"], "label": d.get("label") or "", "relation": d.get("relation") or "exact",
+                    "method": "human", "confidence": "high", "status": "manual", "decision": d.get("id")}
+        link = (links.get(name) or {}).get(target)
+        if not link:
+            continue
+        if d and d["type"] == "reject_link" and d.get("link_id") in (None, "", link.get("id")):
+            continue
+        link = {**link, "status": link_status(link)}
+        if d and d["type"] == "accept_link" and d.get("link_id") in (None, "", link.get("id")):
+            link = {**link, "status": "confirmed", "decision": d.get("id")}
+        if best is None or STATUS_RANK.get(link["status"], 0) > STATUS_RANK.get(best["status"], 0):
+            best = link
+    return best
+
+
+def apply_links(record: dict, links: dict, decisions: dict[tuple[str, str], dict] | None = None) -> list[dict]:
+    """Copy the links of a refined entity (its name and every name merged into it) onto
+    it; returns change events. Gazetteer identifiers already on the record are kept.
+    Applied, confirmed and manual links become `wikidata` / `eurovoc`; pending ones are
+    kept as `pending_links` (not exported, shown for confirmation)."""
+    names = list(dict.fromkeys([record["name"], *(record.get("merged_from") or [])]))
+    events, methods, confidences, statuses, pending = [], {}, [], {}, {}
+    for target in LINK_TARGETS:
+        link = effective_link(names, target, links, decisions)
+        if not link:
+            continue
+        if link["status"] == "pending":
+            pending[target] = {k: link[k] for k in ("id", "label", "relation", "method", "confidence", "source",
+                                                    "reason") if link.get(k)}
+            continue
+        actor = "human" if link["status"] in ("manual", "confirmed") else "normalizer"
+        if target == "wikidata":
+            if not record.get("wikidata"):
+                record["wikidata"] = link["id"]
+                events.append(change("concept_linked", f"wikidata {link['method']} ({link['status']})", actor=actor,
+                                     target=class_target(record["name"]) + ".wikidata", after=link["id"]))
+            if record["wikidata"] != link["id"]:
+                continue        # the gazetteer identifier wins
+            record["wikidata_relation"] = link.get("relation", "exact")
+        elif link["method"] != "gazetteer":
+            record["eurovoc"] = {k: link[k] for k in ("id", "label", "relation", "source") if link.get(k)}
+            events.append(change("concept_linked", f"eurovoc {link['method']} ({link['status']})", actor=actor,
+                                 target=class_target(record["name"]) + ".eurovoc", after=link["id"]))
+        methods[target] = link["method"]
+        statuses[target] = link["status"]
+        confidences.append(link.get("confidence", "low"))
     if methods:
         record["link_method"] = methods
+        record["link_status"] = statuses
         record["link_confidence"] = max(confidences, key=lambda c: CONFIDENCE_RANK.get(c, 0))
+    if pending:
+        record["pending_links"] = pending
     return events
 
 
@@ -701,6 +789,13 @@ def link_stats(refined: dict) -> dict:
         out["eurovoc"] += has_ev
         for target, method in (e.get("link_method") or {}).items():
             out[f"method:{target}:{method}"] += 1
+        for target, status in (e.get("link_status") or {}).items():
+            out[f"status:{status}"] += 1
+        for target, link in (e.get("pending_links") or {}).items():
+            out["status:pending"] += 1
+            out[f"pending:{target}:{link.get('method')}"] += 1
+        if e.get("pending_links"):
+            out[f"{kind}:with_pending"] += 1
         if (e.get("eurovoc") or {}).get("relation") == "close" or e.get("wikidata_relation") == "close":
             out["close_match"] += 1
     total = out["class:total"] + out["individual:total"]

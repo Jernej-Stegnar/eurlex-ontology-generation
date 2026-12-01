@@ -7,7 +7,9 @@ although their ontology did not change, and source concepts that cannot be
 found in the refined ontology. `layers`, `checks` and `identity` measure the
 second supervisor feedback: what comes only from chunks that never passed review,
 elements that contradict their own sentence (utils/rule_checks.py), and concepts
-that share a Wikidata / EuroVoc identifier. `missing_items` counts the outcome the
+that share a Wikidata / EuroVoc identifier (with --refinement-report: the merges the
+refinement made and the candidate clusters left for a person,
+utils/entity_identity.py). `missing_items` counts the outcome the
 reviser gave each item of the review's to_add list, per round
 (pipelines/ontology_revision/missing_items.py).
 
@@ -429,6 +431,20 @@ def revision_checks_report(revisions, approved: dict[str, bool]) -> dict:
     return _tally(rules)
 
 
+def identity_resolution(report: dict) -> dict:
+    """Merges made by the refinement and candidate clusters (refinement report)."""
+    ident = report.get("identity") or {}
+    return {
+        "counts": ident.get("counts") or {},
+        "merged": [f"{', '.join(m['members'])} -> {m['into']} ({', '.join(m['signals'])})"
+                   for m in ident.get("merged") or []],
+        "candidates": [f"{', '.join(x['name'] for x in c['members'])} (score {c['score']}, "
+                       f"{'; '.join(sorted({s for p in c['pairs'] for s in p['signals']}))}"
+                       f"{', ambiguous' if c.get('ambiguous') else ''})"
+                       for c in ident.get("candidates") or []],
+    }
+
+
 def identity_report(refined: dict) -> dict:
     """Concepts that share an identifier, with type, relation and method of each link."""
     groups: dict[str, dict[str, str]] = defaultdict(dict)
@@ -461,6 +477,7 @@ def main() -> None:
     p.add_argument("--refined", help="refined (or merged) ontology JSON")
     p.add_argument("--unreviewed", help="unreviewed layer JSON (eurlex_odrl_ontology_unreviewed.json): "
                                         "counted together with --refined")
+    p.add_argument("--refinement-report", help="ontology_refinement_report.json: identity merges and candidates")
     p.add_argument("--merge-coverage", nargs="*", default=[],
                    help="merge coverage JSON files (data/08_reporting/merge_coverage/*.json)")
     p.add_argument("--batch-id", type=int, help="keep only rows of this batch")
@@ -496,6 +513,9 @@ def main() -> None:
                 texts.update(df.dropna(subset=["text"]).set_index("chunk_id")["text"].to_dict())
         report["checks"] = checks_report(refined, texts)
         report["identity"] = identity_report(refined)
+        if args.refinement_report:
+            report["identity"]["resolution"] = identity_resolution(
+                json.loads(Path(args.refinement_report).read_text(encoding="utf-8")))
     if revisions is not None and reviews is not None:
         report["revision_checks"] = revision_checks_report(revisions, _approved_chunks(reviews))
 

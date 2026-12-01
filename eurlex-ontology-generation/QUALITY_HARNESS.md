@@ -212,9 +212,21 @@ refined ontology; the refinement applies the links file
   only with the same case. Corporate
   bodies are offered to `Party` concepts only.
 - The gazetteer wins: its QIDs / EU IRIs are never overwritten (`gazetteer`).
+- Status of a link (policy `concept_linking.policy`, section 0k): `applied` for
+  `gazetteer`, `label_exact`, `relik_exact` with relation exact; `pending` for every
+  LLM choice (`relik_llm`, `retriever_llm`), `wikidata_label` and every closeMatch.
+  Only applied links and the ones a person confirmed reach `wikidata` / `eurovoc`;
+  pending ones wait on the entity as `pending_links` and are not exported.
+- A link applied in an earlier run is not read back as a fact: before phase 4 of the
+  second feedback the linker turned every `wikidata` of the refined ontology into an
+  `existing / high` link, so a wrong link of one run (`Cancellation` -> "unscheduling
+  of an appointment") became "sure" in the next. Now only gazetteer identifiers are
+  kept; identifiers that came from a link are linked again.
 - Refined fields: `wikidata` (+ `wikidata_relation`), `eurovoc` {id, label,
-  relation, source}, `link_method` per target, `link_confidence` (high: gazetteer
-  or exact match; medium: LLM exact; low: LLM close); events `concept_linked`.
+  relation, source}, `link_method` and `link_status` per target, `link_confidence`
+  (high: gazetteer or exact match; medium: LLM exact; low: LLM close),
+  `pending_links`; events `concept_linked` (actor `human` for confirmed or manual
+  links).
 - Export: individuals `owl:sameAs` Wikidata only for an exact link, otherwise
   `skos:closeMatch`; classes `skos:exactMatch` / `skos:closeMatch`; EuroVoc
   `skos:exactMatch` / `skos:closeMatch`; `eo:linkMethod`, `eo:linkConfidence`.
@@ -224,8 +236,46 @@ refined ontology; the refinement applies the links file
   unlinked concepts, without showing the method; annotators judge
   correct / close / wrong and give `better_iri` for missed links.
   `evaluate_ontology.py --link-gold` reports precision strict (correct) and
-  lenient (correct + close) per method and target, missed links, and coverage
-  (`link_stats`, also in `batch_report.py` as `concept_links`).
+  lenient (correct + close) per method, target and status (applied / confirmed /
+  pending: the sheet also samples pending links, without showing their status),
+  missed links, and coverage (`link_stats`, also in `batch_report.py` as
+  `concept_links`, with `status:*` counts).
+
+### 0k. Identity of entities and links waiting for a person
+
+Second supervisor feedback (d), (e): merge the entities that share an identifier,
+and keep low-confidence links aside until someone confirms them.
+
+- **Pending links** (`utils/concept_linking.py`, policy above). Curation decisions
+  `accept_link` (a pending link becomes `confirmed`), `reject_link` (removed, applied
+  or pending) and `set_link` (an identifier given by a person, `manual`) are applied
+  by the refinement; `apply_links` also reads the links of every name merged into an
+  entity (`merged_from`), so a merge or a rename does not lose a link.
+- **Identity** (`utils/entity_identity.py`), in the refinement, after the gazetteer
+  renames and before curated merges. Signals per pair: `strong_id` (same QID / IRI,
+  exact, both links trusted: gazetteer, applied or confirmed), `gazetteer_variant` (a
+  prefixed spelling of a gazetteer entity: `EU_Commission`, `EUParliament`,
+  `ECourtOfAuditors`, `ECentralBank`; prefix dropped or read as "European" must give
+  one and the same entity), `same_id` (same identifier, a link pending),
+  `prefix_variant` (same name without the prefixes: `Union's_macro-financial_assistance`
+  / `MacroFinancialAssistance`), `acronym` (`EC` = initials of European Commission;
+  `ambiguous` when it fits several), `shared_quote` (score only). Blockers: different
+  core type, different numbers, two gazetteer entities, `keep_distinct`.
+- `strong_id` and `gazetteer_variant` merge at once (rename with event
+  `entities_merged_by_id` / `entities_merged_by_variant`, actor `merger`; canonical:
+  the gazetteer name, else the one with more support). An LLM link never merges: it
+  is pending. The other pairs become candidate clusters with type, kind, links,
+  quotes and number of rules of each member, the signals and a score
+  (`report["identity"]`, dataset `entity_candidates` =
+  data/08_reporting/entity_candidates.json); no canonical is proposed when a cluster
+  holds two gazetteer entities (`ECouncil`: Council or European Council). A person
+  resolves them with `merge_entities` or `keep_distinct` (`scripts/curation.py`,
+  the curation app of phase 5).
+- `batch_report.py --refinement-report` lists merges and candidates
+  (`identity.resolution`).
+- Not done: acronyms defined in the act ("(the 'Commission')") and embedding
+  similarity in the grey zone are not signals yet; acronyms never merge by
+  themselves.
 
 ### 0h. Checks of an element against its own sentence
 

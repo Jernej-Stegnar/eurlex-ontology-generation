@@ -148,15 +148,37 @@ LINKS = {
 }
 
 
-def test_refinement_applies_links_and_export_writes_them():
+# a person confirmed the two links an LLM chose (curation decisions accept_link)
+ACCEPTED = [{"type": "accept_link", "entity": "JordanianMinistryOfFinance", "target": "wikidata", "id": "d1",
+             "status": "accepted"},
+            {"type": "accept_link", "entity": "PublicFinanceManagementSystems", "target": "eurovoc", "id": "d2",
+             "status": "accepted"}]
+
+
+def test_llm_and_close_links_wait_for_a_person():
     refined, report = refine_ontology(_merged(), links=LINKS)
+    ents = {e["name"]: e for e in refined["classes"] + refined["individuals"]}
+    mfa = ents["MacroFinancialAssistance"]
+    assert mfa["link_status"] == {"wikidata": "applied", "eurovoc": "applied"}
+    ministry = ents["JordanianMinistryOfFinance"]
+    assert "wikidata" not in ministry and ministry["pending_links"]["wikidata"]["id"] == "Q222"
+    assert ents["PublicFinanceManagementSystems"]["pending_links"]["eurovoc"]["relation"] == "close"
+    g, _ = export_rdf(refined)
+    assert not any(str(o).endswith("Q222") for o in g.objects())          # pending: not exported
+    s = link_stats(refined)
+    assert s["status:applied"] == 2 and s["status:pending"] == 2  # noqa: PLR2004
+
+
+def test_refinement_applies_links_and_export_writes_them():
+    refined, report = refine_ontology(_merged(), links=LINKS, curation=ACCEPTED)
     ents = {e["name"]: e for e in refined["classes"] + refined["individuals"]}
     mfa = ents["MacroFinancialAssistance"]
     assert mfa["wikidata"] == "Q111" and mfa["eurovoc"]["id"].endswith("/1")
     assert mfa["link_method"] == {"wikidata": "relik_exact", "eurovoc": "label_exact"}
     assert mfa["link_confidence"] == "high"
+    assert ents["JordanianMinistryOfFinance"]["link_status"] == {"wikidata": "confirmed"}
     assert report["changes"]["concept_linked"] == 3  # noqa: PLR2004
-    assert {e["actor"] for e in report["events"] if e["code"] == "concept_linked"} == {"normalizer", "llm_reviewer"}
+    assert {e["actor"] for e in report["events"] if e["code"] == "concept_linked"} == {"normalizer", "human"}
 
     g, stats = export_rdf(refined)
     iri = {str(s).rsplit("/", 1)[-1]: s for s in g.subjects() if isinstance(s, URIRef)}
@@ -179,7 +201,7 @@ def test_gazetteer_identifiers_are_not_overwritten():
 
 
 def test_link_sheet_and_precision(tmp_path):
-    refined, _ = refine_ontology(_merged(), links=LINKS)
+    refined, _ = refine_ontology(_merged(), links=LINKS, curation=ACCEPTED)
     rows = link_sheet_rows(refined, n=10, seed=1, unlinked_share=0.0)
     assert len(rows) == 4 and "method" not in rows[0]  # noqa: PLR2004
     verdict = {"Q111": "correct", "Q222": "wrong", "/1": "correct", "/4": "close"}
@@ -191,6 +213,20 @@ def test_link_sheet_and_precision(tmp_path):
     assert m["judged_links"] == {"n": 4, "precision_strict": 50.0, "precision_lenient": 75.0}
     assert m["by_method"]["relik_llm"]["precision_strict"] == 0.0
     assert m["by_method"]["label_exact"]["precision_strict"] == 100.0  # noqa: PLR2004
+    assert set(m["by_status"]) == {"applied", "confirmed"}
+
+
+def test_pending_links_are_sampled_and_measured_apart(tmp_path):
+    refined, _ = refine_ontology(_merged(), links=LINKS)
+    rows = link_sheet_rows(refined, n=10, seed=1, unlinked_share=0.0)
+    assert len(rows) == 4 and "status" not in rows[0]  # noqa: PLR2004
+    for r in rows:
+        r["judgement"] = "wrong" if r["link_iri"].endswith("Q222") else "correct"
+    sheet = tmp_path / "links.csv"
+    pd.DataFrame(rows).to_csv(sheet, index=False)
+    m = link_gold_metrics(refined, str(sheet))
+    assert m["by_status"]["applied"]["precision_strict"] == 100.0  # noqa: PLR2004
+    assert m["by_status"]["pending"]["precision_strict"] == 50.0  # noqa: PLR2004
 
 
 def test_skos_file(tmp_path):
@@ -240,3 +276,27 @@ def test_guards_against_loose_links():
     linker = ConceptLinker(index=_index(), encode=encode, choose=choose, k=1)
     ev, _ = linker.eurovoc({"name": "Suspension", "type": "Legal_extension"})
     assert ev is None and linker.stats["llm_rejected_no_shared_word"] == 1
+
+
+def test_set_and_reject_link_decisions():
+    curation = [{"type": "set_link", "entity": "JordanianMinistryOfFinance", "target": "wikidata",
+                 "link_id": "Q333", "label": "Ministry of Finance (Jordan)", "id": "d3", "status": "accepted"},
+                {"type": "reject_link", "entity": "MacroFinancialAssistance", "target": "eurovoc", "id": "d4",
+                 "status": "accepted"}]
+    refined, report = refine_ontology(_merged(), links=LINKS, curation=curation)
+    ents = {e["name"]: e for e in refined["classes"] + refined["individuals"]}
+    assert ents["JordanianMinistryOfFinance"]["wikidata"] == "Q333"
+    assert ents["JordanianMinistryOfFinance"]["link_status"] == {"wikidata": "manual"}
+    assert "eurovoc" not in ents["MacroFinancialAssistance"]
+
+
+def test_a_link_of_an_earlier_run_is_linked_again():
+    """The refined ontology already holds the links applied by the previous run: the
+    linker must not read them back as facts ('existing / high')."""
+    linker = ConceptLinker()
+    earlier = {"name": "Cancellation", "type": "Asset", "wikidata": "Q54806642",
+               "link_method": {"wikidata": "relik_exact"}}
+    assert linker.wikidata(earlier, {}, None) is None
+    gazetteer = {"name": "Jordan", "type": "Party", "wikidata": "Q810", "type_source": "gazetteer",
+                 "link_method": {"wikidata": "gazetteer"}}
+    assert linker.wikidata(gazetteer, {}, None)["method"] == "gazetteer"

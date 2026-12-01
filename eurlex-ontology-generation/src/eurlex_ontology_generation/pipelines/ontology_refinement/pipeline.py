@@ -1,6 +1,7 @@
 from kedro.pipeline import Pipeline, node
 
 from .nodes import (
+    extract_entity_candidates,
     load_chunk_reviews,
     load_concept_links,
     load_curation,
@@ -51,6 +52,12 @@ def create_pipeline(**kwargs) -> Pipeline:
                 ],
                 outputs=["refined_ontology_all_layers", "refinement_report"],
                 name="refine_ontology_node",
+            ),
+            node(
+                func=extract_entity_candidates,
+                inputs="refinement_report",
+                outputs="entity_candidates",
+                name="extract_entity_candidates_node",
             ),
             node(
                 func=split_review_layers,

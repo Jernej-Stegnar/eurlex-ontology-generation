@@ -367,15 +367,26 @@ WIKIDATA_PAGE = "https://www.wikidata.org/wiki/"
 
 
 def _link_rows(e: dict) -> list[dict]:
-    """One row per link the linker made (gazetteer identifiers are checked elsewhere)."""
+    """One row per link the linker made (gazetteer identifiers are checked elsewhere):
+    applied or confirmed ones, and the pending ones waiting for a person
+    (`pending_links`), so that the precision of both can be compared."""
     rows, methods = [], e.get("link_method") or {}
+    statuses = e.get("link_status") or {}
     if e.get("wikidata") and methods.get("wikidata") not in (None, "gazetteer", "existing"):
         rows.append({"target": "wikidata", "link_iri": WIKIDATA_PAGE + e["wikidata"],
-                     "relation_claimed": e.get("wikidata_relation", "exact"), "method": methods["wikidata"]})
+                     "relation_claimed": e.get("wikidata_relation", "exact"), "method": methods["wikidata"],
+                     "status": statuses.get("wikidata", "applied")})
     ev = e.get("eurovoc") or {}
     if ev.get("id") and methods.get("eurovoc") not in (None, "gazetteer"):
         rows.append({"target": ev.get("source", "eurovoc"), "link_iri": ev["id"], "link_label": ev.get("label", ""),
-                     "relation_claimed": ev.get("relation", "exact"), "method": methods["eurovoc"]})
+                     "relation_claimed": ev.get("relation", "exact"), "method": methods["eurovoc"],
+                     "status": statuses.get("eurovoc", "applied")})
+    for target, link in (e.get("pending_links") or {}).items():
+        iri = WIKIDATA_PAGE + link["id"] if target == "wikidata" else link["id"]
+        rows.append({"target": link.get("source", target) if target != "wikidata" else "wikidata",
+                     "link_iri": iri, "link_label": link.get("label", ""),
+                     "relation_claimed": link.get("relation", "exact"), "method": link.get("method", "unknown"),
+                     "status": "pending"})
     return rows
 
 
@@ -415,10 +426,11 @@ def link_gold_metrics(onto: dict, sheet_path: str) -> dict:
     missed_links       sampled unlinked concepts for which the annotator gave a better_iri
     """
     df = pd.read_csv(sheet_path, encoding="utf-8", dtype=str).fillna("")
-    method_of = {}
+    method_of, status_of = {}, {}
     for e in _entities(onto):
         for r in _link_rows(e):
             method_of[(e["name"], r["link_iri"])] = r["method"]
+            status_of[(e["name"], r["link_iri"])] = r["status"]
     judgement = df["judgement"].str.strip().str.lower()
     judged = df[judgement.isin(LINK_JUDGEMENTS) & (df["target"] != "none")].copy()
     unlinked = df[df["target"] == "none"]
@@ -429,8 +441,11 @@ def link_gold_metrics(onto: dict, sheet_path: str) -> dict:
                 "precision_lenient": _pct(int(j.isin(["correct", "close"]).sum()), len(rows))}
 
     judged["method"] = [method_of.get((n, i), "unknown") for n, i in zip(judged["name"], judged["link_iri"])]
+    judged["status"] = [status_of.get((n, i), "unknown") for n, i in zip(judged["name"], judged["link_iri"])]
     return {
         "judged_links": prec(judged),
+        # applied (by the policy) / confirmed / pending: does the policy keep the bad links out?
+        "by_status": {s: prec(g) for s, g in judged.groupby("status")},
         "by_method": {m: prec(g) for m, g in judged.groupby("method")},
         "by_target": {t: prec(g) for t, g in judged.groupby("target")},
         "unlinked_sampled": len(unlinked),

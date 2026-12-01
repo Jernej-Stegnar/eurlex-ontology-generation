@@ -225,12 +225,12 @@ def cmd_link(cfg: dict, args) -> None:  # noqa: PLR0912, PLR0915
     concept_linker = ConceptLinker(index=index, encode=encode, qids=qids, choose=choose,
                                    act_descriptors=act_descriptors(cfg.get("corpus_path")),
                                    wikidata_label_lookup=label_lookup, k=int(cfg.get("k", 8)),
-                                   prior_bonus=float(cfg.get("prior_bonus", 0.05)))
+                                   prior_bonus=float(cfg.get("prior_bonus", 0.05)), policy=cfg.get("policy"))
     links = concept_linker.link(refined, texts, spans)
     wikipedia.save()
     if label_lookup is not None:
         linker.save()
-    links["meta"] = {"refined": str(refined_path.relative_to(ROOT).as_posix()),
+    links["meta"] = {"refined": str(refined_path.relative_to(ROOT).as_posix()), "policy": concept_linker.policy,
                      "relik": spans is not None, "eurovoc_index": index is not None,
                      "encoder": (index.meta.get("encoder") if index else None), "llm": choose is not None}
     out = ROOT / (args.out or cfg["links_path"])

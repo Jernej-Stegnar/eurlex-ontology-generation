@@ -197,6 +197,15 @@ refinement_report:
     indent: 2
     ensure_ascii: false
 
+# entities that may be the same (utils/entity_identity.py): merges done by the
+# refinement and candidate clusters for a person (merge_entities / keep_distinct)
+entity_candidates:
+  type: json.JSONDataset
+  filepath: data/08_reporting/entity_candidates.json
+  save_args:
+    indent: 2
+    ensure_ascii: false
+
 # rdflib graphs passed between ontology_export nodes: hand over by reference
 ontology_rdf_graph:
   type: MemoryDataset

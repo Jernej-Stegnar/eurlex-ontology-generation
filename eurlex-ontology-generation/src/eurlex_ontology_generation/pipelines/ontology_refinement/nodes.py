@@ -7,7 +7,11 @@ Steps (no LLM involved; Wikidata is optional and off by default):
   1. remove ODRL meta-model leakage (AuditDuty, ...PermissionTarget)
   2. split composite parties (EuropeanParliamentAndCouncil)
   3. rename known entities to their gazetteer name and merge duplicates
-     (SolidarityFund / EU Solidarity Fund -> European_Union_Solidarity_Fund)
+     (SolidarityFund / EU Solidarity Fund -> European_Union_Solidarity_Fund);
+     merge the spellings of one entity found by utils/entity_identity.py (same
+     trusted identifier, or a prefixed spelling of a gazetteer entity:
+     EU_Commission -> European_Commission); the uncertain pairs go to
+     `report["identity"]["candidates"]` (data/08_reporting/entity_candidates.json)
   4. resolve type, is_a and kind for every entity (gazetteer > declared is_a >
      head-noun keyword > declared type); optionally confirm low-confidence
      kinds against Wikidata (P31 vs P279)
@@ -29,7 +33,8 @@ from pathlib import Path
 from typing import Any
 
 from ...utils.changelog import change, class_target, stamp
-from ...utils.concept_linking import apply_links, load_links
+from ...utils.concept_linking import apply_links, link_decisions, load_links
+from ...utils.entity_identity import candidate_clusters, concept_info, find_identities
 from ...utils.entity_linking import WikidataLinker, load_gazetteer
 from ...utils.ontology_normalize import CORE_ENTITIES, split_composite, type_entity
 from ...utils.ontology_schema import RULE_KINDS
@@ -87,6 +92,12 @@ def load_chunk_reviews(directory: str | None) -> dict:
     return _load_chunk_reviews(directory)
 
 
+def extract_entity_candidates(report: dict) -> dict:
+    """The identity part of the refinement report: merges done and candidate clusters
+    for a person (data/08_reporting/entity_candidates.json)."""
+    return report.get("identity") or {"merged": [], "candidates": [], "counts": {}}
+
+
 def split_review_layers(refined: dict) -> tuple[dict, dict]:
     """(core ontology, unreviewed layer) of a refined ontology with review_status."""
     return split_layers(refined)
@@ -114,8 +125,9 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                     chunk_reviews: dict | None = None,
                     layers: str = "split") -> tuple[dict, dict]:
     """See module docstring. `curation` holds accepted decisions (set_typing,
-    merge_entities, remove_rule, promote_class, demote_class); they are applied
-    last, so a person's decision always wins over heuristics.
+    merge_entities, keep_distinct, remove_rule, promote_class, demote_class,
+    accept_link, reject_link, set_link, ...); they are applied last, so a person's
+    decision always wins over heuristics.
     Classes supported by fewer than `min_documents_for_class` acts get
     status `candidate` (kept, flagged) unless promoted by a decision.
     `links` (scripts/link_concepts.py, via load_concept_links) adds Wikidata /
@@ -168,6 +180,32 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
             log["renamed_to_gazetteer"].append(f"{name} -> {hit.name}")
             events.append(change("renamed_to_gazetteer", name, target=class_target(name),
                                  before=name, after=hit.name))
+
+    # same entity under several spellings (utils/entity_identity.py): the pairs with
+    # an automatic signal are merged now, the others become candidates for a person
+    decisions = link_decisions(curation)
+    info: dict[str, dict] = {}
+    for cls in _dicts(merged.get("classes")):
+        name = cls.get("name")
+        if not isinstance(name, str) or rename.get(name, name) is None:
+            continue
+        current = rename.get(name) or name
+        if current not in info:
+            info[current] = concept_info(current, cls, gazetteer, links, decisions)
+    keep_distinct = [d["entities"] for d in curation if d.get("type") == "keep_distinct" and d.get("entities")]
+    identity_merges, identity_pairs = find_identities(list(info.values()), gazetteer, keep_distinct)
+    for m in identity_merges:
+        code = "entities_merged_by_id" if "strong_id" in m["signals"] else "entities_merged_by_variant"
+        for member in m["members"]:
+            if member == m["into"]:
+                continue
+            for original, now in list(rename.items()) + [(member, member)]:
+                if (now or original) == member:
+                    rename[original] = m["into"]
+            changes[code] += 1
+            log[code].append(f"{member} -> {m['into']} ({', '.join(m['signals'])})")
+            events.append(change(code, ", ".join(m["signals"]), actor="merger", target=class_target(member),
+                                 before=member, after=m["into"]))
 
     # curated merges: every listed name is renamed to the target
     for d in curation:
@@ -403,7 +441,7 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
             record["merged_from"] = sorted(set(e["variants"]))
         if e.get("provenance"):
             record["provenance"] = e["provenance"]
-        linked = apply_links(record, links)
+        linked = apply_links(record, links, decisions)
         if linked:
             changes["concept_linked"] += 1
             events.extend(linked)
@@ -486,6 +524,13 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
     }
 
     events.extend(assign_review_status(refined, chunk_reviews, curation, layers))
+    rules_of: Counter = Counter()
+    for rs in rights_model.values():
+        for r in rs:
+            rules_of[r["party"]] += 1
+            if r.get("asset"):
+                rules_of[r["asset"]] += 1
+    clusters = candidate_clusters(identity_pairs, info, rename, rules_of)
     consistency = check_consistency(refined)
     if linker:
         linker.save()
@@ -503,6 +548,9 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                    "relationships": len(relationships),
                    **{k: len(v) for k, v in rights_model.items()}},
         "layers": {"mode": layers, **layer_counts(refined)},
+        "identity": {"merged": identity_merges, "candidates": clusters,
+                     "counts": {"merged": len(identity_merges), "candidate_clusters": len(clusters),
+                                "candidate_pairs": sum(len(c["pairs"]) for c in clusters)}},
     }
     return refined, report
 
