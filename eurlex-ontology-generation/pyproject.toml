@@ -23,6 +23,7 @@ dependencies = [
     "filelock>=4.0.9",
     "rdflib>=7.0",
     "pyshacl>=0.26",
+    "streamlit>=1.65.0",
 ]
 
 [project.scripts]

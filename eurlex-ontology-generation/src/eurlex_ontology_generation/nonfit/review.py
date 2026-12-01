@@ -6,6 +6,7 @@ and writes decisions.jsonl next to them.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from .cases import Case, read_cases
 from .decisions import CardState, card_states, read
 
 EURLEX = "https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:{celex}"
+_QUOTE = re.compile(r'eo:quote\s+"((?:[^"\\]|\\.)*)"')
 
 
 def eurlex_link(celex: str) -> str:
@@ -86,8 +88,11 @@ def case_rows(bundle: Bundle, card: Card) -> list[dict]:
     for cid in card.case_ids:
         c = bundle.cases.get(cid)
         r = bundle.rules.get(cid, {})
-        if c is None:                      # seed cards cite gold rows, not P2 cases
-            out.append({"case_id": cid, "act": cid.split("-")[0], "article": "", "quote": "", "why": "gold row",
+        if c is None:                      # seed cards cite gold rows, not P2 cases: quote from the example
+            ex = next((e.get("turtle", "") for e in card.examples if e.get("case_id") == cid), "")
+            m = _QUOTE.search(ex)
+            out.append({"case_id": cid, "act": cid.split("-")[0], "article": "", "why": "gold row (T17 L1 graph)",
+                        "quote": m.group(1).replace('\\"', '"') if m else "",
                         "link": eurlex_link(cid.split("-")[0]), "extracted": [], "gold": []})
             continue
         out.append({"case_id": cid, "act": c.CELEX, "article": c.article, "quote": c.quote,

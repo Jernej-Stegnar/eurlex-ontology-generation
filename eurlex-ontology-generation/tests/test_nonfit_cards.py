@@ -271,4 +271,5 @@ def test_queue_views_and_case_rows(tmp_path):
     assert [c.card_id for c, _ in queue(b)] == ["S-x", "C-a"]
     assert [c.card_id for c, _ in queue(b, "decided")] == ["C-b"]
     assert eurlex_link(ACT).endswith("CELEX:39999R0001")
-    assert case_rows(b, seed)[0]["why"] == "gold row"
+    row = case_rows(b, seed)[0]
+    assert row["why"].startswith("gold row") and row["quote"].startswith("Operators shall register")
