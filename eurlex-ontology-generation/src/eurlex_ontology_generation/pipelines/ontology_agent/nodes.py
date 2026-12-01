@@ -78,13 +78,20 @@ def agent_extract_batch(
         skills_dir=agent.get("skills_dir"), memory_dir=agent.get("memory_dir"),
         traces_dir=agent.get("traces_dir"), nonfit_tool=agent.get("nonfit_tool", False),
         nonfit_dir=agent.get("nonfit_dir"), run_name=agent.get("run_name", "") or "", llm=llm)
+    catalog_version = ""
+    if agent.get("eo_catalog_dir"):                # T16 P4: approved extension constructs
+        from ...nonfit.catalog import guidance, load_catalog
+        catalog = load_catalog(agent["eo_catalog_dir"])
+        cfg.eo_constructs, cfg.eo_guidance, catalog_version = tuple(catalog.constructs), guidance(catalog), catalog.version
+    only = set(agent.get("only_chunks") or [])     # re-extract a subset (e.g. chunks with affected cases)
 
     acts = load_acts(batch, partition_manifest, batch_id, batch_group_size)
     texts = dict(zip(batch["chunk_id"], batch["chunk_text"]))
     results = []
     for celex, act in acts.items():
-        ids = [c for c in batch.loc[batch["CELEX"] == celex, "chunk_id"]]
-        results += run_act(act, ids, cfg)
+        ids = [c for c in batch.loc[batch["CELEX"] == celex, "chunk_id"] if not only or c in only]
+        if ids:
+            results += run_act(act, ids, cfg)
 
     cand, rev, revw = [], [], []
     for r in results:
@@ -100,6 +107,7 @@ def agent_extract_batch(
                      "agent_unparsable_calls": r.unparsable_calls, "agent_repaired_calls": r.repaired_calls,
                      "agent_nonfit_reports": r.nonfit_reports, "agent_nonfit_refused": r.nonfit_refused,
                      "skills_loaded": ";".join(r.skills_loaded), "library_hash": r.library_hash,
+                     "eo_catalog": catalog_version,
                      "seconds": r.seconds, "detail": r.detail})
         rev.append({**common, "round": 1, "text": texts[r.chunk_id], "done_reason": r.done_reason,
                     "prompt_tokens": r.prompt_tokens, "output_tokens": r.output_tokens, "ontology": normalized,

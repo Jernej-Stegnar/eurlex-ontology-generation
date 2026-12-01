@@ -226,6 +226,13 @@ def _harness_findings(onto: dict, chunk_text: str) -> list[dict]:
                                  "message": f"rights_model.{kind}[{i}] ({r.get('action_label')}): none of its words "
                                             "appear in the current chunk. Keep only rules stated in this chunk; "
                                             "rules from neighbouring chunks belong to those chunks."})
+    for i, s in enumerate(onto.get("eo_statements") or []):      # T16 P4 extension statements
+        q = str(s.get("quote", ""))
+        if len(norm(q).split()) < 6 or not is_anchored(q, chunk_text):
+            findings.append({"code": "eo_statement_quote", "severity": "warning",
+                             "message": f"eo_statements[{i}] ({s.get('construct')}): quote is not at least 6 words "
+                                        "copied exactly from the current chunk. Copy the provision's words verbatim, "
+                                        "or drop the statement if the provision is not in this chunk."})
     return findings
 
 

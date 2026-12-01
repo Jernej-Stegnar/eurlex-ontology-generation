@@ -38,10 +38,34 @@ class ExampleInstance(BaseModel):
     source_context: str = Field(description="The sentence the value comes from, copied from the text.")
 
 
-@lru_cache(maxsize=4)
-def build_ontology_model(vocabulary_path: str | None = None) -> type[BaseModel]:
-    """Return the OntologyExtraction model for the given vocabulary file."""
+EO_KINDS = ("entry_into_force", "application", "end_of_validity", "addition", "replacement", "repeal", "deletion",
+            "amendment", "overrides", "defeater", "derogates_from", "without_prejudice_to", "territorial", "personal",
+            "material", "temporal", "circumvention")
+
+
+def _eo_statement_model(constructs: tuple[str, ...]) -> type[BaseModel]:
+    return create_model(
+        "EoStatement",
+        construct=(_lit(constructs), Field(description="Which approved extension construct this is.")),
+        kind=(_lit(EO_KINDS), Field(description="Kind within the construct (see the construct list).")),
+        quote=(str, Field(description="The provision's words copied exactly from the current chunk (>= 6 words).")),
+        applies_to=(str, Field("", description="'act', the action_label of a rule of this chunk, or the act named in the text.")),
+        date=(str, Field("", description="YYYY-MM-DD when the text gives a calendar date, else ''.")),
+        date_expression=(str, Field("", description="Words that fix the date when there is no calendar date.")),
+        location=(str, Field("", description="Provision cited: amended location, derogated or protected provision.")),
+    )
+
+
+@lru_cache(maxsize=8)
+def build_ontology_model(vocabulary_path: str | None = None, constructs: tuple[str, ...] = ()) -> type[BaseModel]:
+    """Return the OntologyExtraction model for the given vocabulary file.
+
+    ``constructs`` (T16 P4): approved extension constructs to add. Statement constructs add a top-level
+    ``eo_statements`` list; ``constraint_logic`` and ``parties`` add optional rule fields. Empty = the schema
+    the pipeline and agent A2 use, unchanged.
+    """
     vocab: Vocabulary = load_vocabulary(vocabulary_path)
+    statement_constructs = tuple(c for c in constructs if c not in ("constraint_logic", "parties"))
 
     OntologyClass = create_model(
         "OntologyClass",
@@ -75,6 +99,12 @@ def build_ontology_model(vocabulary_path: str | None = None) -> type[BaseModel]:
         provision=(_lit(PROVISIONS), Field("article", description="Where the rule is stated. Recitals are not binding.")),
         constraints=(list[Constraint], Field(default_factory=list)),
     )
+    if "constraint_logic" in constructs:
+        rule_fields["constraint_logic"] = (Literal["and", "or", "xone"], Field(
+            "and", description="How the constraints combine: and = all, or = any one, xone = exactly one."))
+    if "parties" in constructs:
+        rule_fields["parties"] = (list[str], Field(
+            default_factory=list, description="All parties that hold this duty jointly, when there are several."))
     Rule = create_model("Rule", **rule_fields)
     RightsModel = create_model(
         "RightsModel",
@@ -82,8 +112,7 @@ def build_ontology_model(vocabulary_path: str | None = None) -> type[BaseModel]:
         prohibitions=(list[Rule], Field(default_factory=list)),
         duties=(list[Rule], Field(default_factory=list)),
     )
-    return create_model(
-        "OntologyExtraction",
+    top = dict(
         ontology_name=(str, ...),
         description=(str, ...),
         odrl_alignment=(ODRLAlignment, ...),
@@ -93,6 +122,9 @@ def build_ontology_model(vocabulary_path: str | None = None) -> type[BaseModel]:
         legal_patterns=(list[LegalPattern], Field(default_factory=list)),
         example_instances=(list[ExampleInstance], Field(default_factory=list)),
     )
+    if statement_constructs:
+        top["eo_statements"] = (list[_eo_statement_model(statement_constructs)], Field(default_factory=list))
+    return create_model("OntologyExtraction", **top)
 
 
 EXPECTED_TOP_LEVEL_KEYS = [

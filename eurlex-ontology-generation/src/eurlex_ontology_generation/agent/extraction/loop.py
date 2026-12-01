@@ -78,6 +78,8 @@ class AgentConfig:
     nonfit_dir: str | None = None                   # <CELEX>.jsonl non-fit log, as nonfit.scan writes
     run_name: str = ""                              # written into each non-fit record
     llm: Callable[..., ChatTurn] | None = None      # (messages, tools, tool_choice) -> ChatTurn
+    eo_constructs: tuple[str, ...] = ()              # T16 P4: approved extension constructs; () = the A2 schema
+    eo_guidance: str = ""                            # system-prompt section describing them (nonfit.catalog.guidance)
 
 
 @dataclass
@@ -141,7 +143,7 @@ def run_chunk(act: Act, chunk_id: str, cfg: AgentConfig, *, library: Library | N
         nonfit = None
     vocab = load_vocabulary(cfg.vocabulary_path)
     gazetteer = load_gazetteer(vocabulary_path=cfg.vocabulary_path)
-    schema_model = build_ontology_model(cfg.vocabulary_path)
+    schema_model = build_ontology_model(cfg.vocabulary_path, tuple(cfg.eo_constructs))
     chunk = act.chunks[act.index_of(chunk_id)]
     st = EpisodeState(act=act, chunk=chunk, memory=memory, library=library, vocab=vocab,
                       gazetteer=gazetteer, schema_model=schema_model, max_submits=cfg.max_submits,
@@ -155,8 +157,8 @@ def run_chunk(act: Act, chunk_id: str, cfg: AgentConfig, *, library: Library | N
 
     system = render_prompt(cfg.system_prompt, cfg.vocabulary_path) + AGENT_SECTION.format(
         lessons=library.lessons_text(), skills=library.index_text(),
-        nonfit_line=NONFIT_LINE if cfg.nonfit_tool else "")
-    user = render_prompt(cfg.user_prompt_template, cfg.vocabulary_path, text=chunk["chunk_text"]) + CHUNK_SUFFIX.format(
+        nonfit_line=NONFIT_LINE if cfg.nonfit_tool else "") + (cfg.eo_guidance or "")
+    user =render_prompt(cfg.user_prompt_template, cfg.vocabulary_path, text=chunk["chunk_text"]) + CHUNK_SUFFIX.format(
         chunk_id=chunk_id, position=act.index_of(chunk_id) + 1, total=len(act.chunks),
         celex=act.celex, act_type=act.act_type)
     messages: list[dict] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
