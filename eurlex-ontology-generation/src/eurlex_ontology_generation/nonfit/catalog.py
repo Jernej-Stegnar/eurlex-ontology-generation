@@ -130,10 +130,37 @@ def build_catalog(cards: list[Card], decisions: list[dict], cases: dict[str, Cas
     return Catalog(approved=approved, constructs=constructs, version=hashlib.sha1(key.encode()).hexdigest()[:12])
 
 
-def load_catalog(cards_dir: str | Path) -> Catalog:
-    d = Path(cards_dir)
-    cases = {c.case_id: c for c in read_cases(d / "cases.jsonl")}
-    return build_catalog(read_cards(d / "cards.json"), read(d / "decisions.jsonl"), cases)
+def load_catalog(source: str | Path) -> Catalog:
+    """From a dashboard folder (cards.json, cases.jsonl, decisions.jsonl) or a snapshot written by to_json.
+
+    A relative snapshot name that does not exist from the working directory is looked up in the package's
+    resources folder (the default is resources/eo_catalog.json)."""
+    p = Path(source)
+    if p.suffix == ".json":
+        if not p.exists():
+            from ..utils.vocabulary import RESOURCES_DIR
+            p = RESOURCES_DIR / p.name
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return Catalog(approved=[ApprovedCard(**a) for a in d["approved"]], constructs=list(d["constructs"]),
+                       version=d["version"])
+    cases = {c.case_id: c for c in read_cases(p / "cases.jsonl")}
+    return build_catalog(read_cards(p / "cards.json"), read(p / "decisions.jsonl"), cases)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the approved catalog of a dashboard folder as a JSON snapshot (to store as resources/eo_catalog.json)."""
+    import argparse
+    import sys
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cards_dir")
+    a = ap.parse_args(argv)
+    sys.stdout.reconfigure(encoding="utf-8")
+    print(load_catalog(a.cards_dir).to_json())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 
 def guidance(catalog: Catalog, max_example_chars: int = 220) -> str:

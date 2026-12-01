@@ -92,6 +92,27 @@ def test_agent_uses_catalog_schema_and_flags_unanchored_statements(tmp_path):
     assert "APPROVED EXTENSION" not in plain.calls[0]["messages"][0]["content"]
 
 
+def test_m3_credit_counts_only_correct_statements_on_none_rows():
+    from eurlex_ontology_generation.nonfit.m3_credit import credit, m3
+    q1, q2, q3 = ("This Directive shall enter into force on the twentieth day following its publication.",
+                  "Directive 94/62/EC is amended as follows for the second time today.",
+                  "Member States shall report by 31 December 2020 on the measures taken.")
+    gs = pd.DataFrame([
+        {"gold_id": "A-1", "CELEX": "A", "rule_type": "none", "flags": "validity", "quote": q1, "found": "False", "in_input": "True"},
+        {"gold_id": "A-2", "CELEX": "A", "rule_type": "none", "flags": "amendment", "quote": q2, "found": "False", "in_input": "True"},
+        {"gold_id": "A-3", "CELEX": "A", "rule_type": "duty", "flags": "validity", "quote": q3, "found": "False", "in_input": "True"},
+        {"gold_id": "A-4", "CELEX": "A", "rule_type": "duty", "flags": "", "quote": "plain", "found": "True", "in_input": "True"},
+    ])
+    st = [{"construct": "validity", "kind": "entry_into_force", "date": "", "CELEX": "A", "chunk_id": "A_1", "nq": " ".join(q1.lower().replace(".", "").split())},
+          {"construct": "amendment", "kind": "repeal", "CELEX": "A", "chunk_id": "A_1", "nq": " ".join(q2.lower().replace(".", "").replace("/", " ").split())},
+          {"construct": "validity", "kind": "application", "CELEX": "A", "chunk_id": "A_1", "nq": " ".join(q3.lower().replace(".", "").split())}]
+    out = credit(gs, st, {"A-1": {"validity_kind": "entryIntoForce", "date": ""}, "A-2": {"operations": ["M"]}})
+    assert out.set_index("gold_id")["credited"].to_dict() == {"A-1": True, "A-2": False, "A-3": False, "A-4": False}
+    assert "fields differ" in out.set_index("gold_id").loc["A-2", "credit_note"]   # repeal vs gold M
+    res = m3(out)
+    assert res["M3 (v2, rules only)"].startswith("0.0%") and res["M3 with statement credit"] == "33.3% (1/3)"
+
+
 def test_construct_eval_counts_recall_fields_and_landing(tmp_path, monkeypatch):
     text = ("Article 4 This Directive shall apply from 1 May 2020. Directive 94/62/EC is amended as follows: "
             "Article 5 is repealed.")
