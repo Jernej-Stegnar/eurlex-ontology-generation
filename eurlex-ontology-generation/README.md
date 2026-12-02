@@ -63,7 +63,10 @@ Always name the pipeline: a bare `kedro run` runs every pipeline, including all 
    `data/03_primary/chunk_batch_manifest.csv`; outputs in `data/04_feature/`.
 3. **Merge → refinement → export**:
    ```
-   uv run python scripts/run_ontology_merge.py --force
+   uv run python scripts/run_ontology_merge.py                     # partitions not merged yet + global merge
+   uv run python scripts/run_ontology_merge.py --force             # merge every partition again
+   uv run python scripts/run_ontology_merge.py --skip-global       # partitions only, no global merge
+   uv run python scripts/run_ontology_merge.py --max-partitions 1  # at most N partitions in this run
    ```
    Refined ontology `data/07_model_output/eurlex_odrl_ontology_refined.json`, Turtle
    `data/07_model_output/eurlex_odrl_ontology.ttl`, reports in `data/08_reporting/`
@@ -90,7 +93,8 @@ Parameters live in `conf/base/parameters_<pipeline>.yml` (namespaced:
 ## Evaluate
 
 ```
-uv run python scripts/batch_report.py --candidates ... --reviews ... --revisions ... --refined ... --unreviewed ... --out report.json
+uv run python scripts/batch_report.py --candidates ... --reviews ... --revisions ... --refined ... --unreviewed ... \
+    --refinement-report ... --merge-coverage ... --out report.json
 uv run python scripts/make_annotation_sheet.py --n 120 --annotator A          # typing gold set
 uv run python scripts/make_annotation_sheet.py --links --n 60 --annotator A   # link gold set
 uv run python scripts/evaluate_ontology.py data/07_model_output/eurlex_odrl_ontology_refined.json \
@@ -108,7 +112,11 @@ comparing the gazetteer with itself (see `QUALITY_HARNESS.md`).
 (`uv run --extra agent python -m eurlex_ontology_generation.agent.mcp_server --root .`). The
 agent never edits the ontology; only accepted decisions are applied by the refinement.
 Decisions on the review layers: `promote_rule` / `reject_rule` (one rule of the unreviewed layer)
-and `approve_chunk` (every element of a chunk goes to the core).
+and `approve_chunk` (every element of a chunk goes to the core). Decisions on identity and
+links: `merge_entities` / `keep_distinct` (the candidates in
+`data/08_reporting/entity_candidates.json`), `accept_link` / `reject_link` / `set_link` (the
+pending links of an entity). Typing and classes: `set_typing`, `promote_class`, `demote_class`,
+`remove_rule`.
 
 ## Tests
 
