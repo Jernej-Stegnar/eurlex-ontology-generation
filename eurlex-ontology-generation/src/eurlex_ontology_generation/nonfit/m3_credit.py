@@ -10,7 +10,8 @@ input that the rules did not find is credited when a statement
 - has the construct of one of the row's flags (validity → validity, amendment → amendment, exception → exception),
 - has a quote overlapping the row's quote (same matcher as the non-fit recall), and
 - is correct: where T17's gold graph has the row's facts, kind and date (validity) or operation (amendment)
-  agree; rows the graph does not cover are credited on construct + quote.
+  agree; elsewhere (e.g. the T14 dev acts) the kind must match the drafting formula of its own quote and a
+  calendar date must be written in it (construct_eval.wording_ok).
 M3 keeps v2's definition (rows with an eo flag, in the input) and is reported with and without the credit,
 also without rows hard only via amendment/sanction, as v2 does.
 """
@@ -23,7 +24,7 @@ from pathlib import Path
 import pandas as pd
 
 from .catalog import FLAG_CONSTRUCT
-from .construct_eval import KIND_IRI, OP_CODE, gold_facts
+from .construct_eval import KIND_IRI, OP_CODE, gold_facts, wording_ok
 from .evaluate import quotes_overlap
 from .record import norm
 from .scan import load_run
@@ -46,12 +47,13 @@ def statements_of(run: str) -> list[dict]:
 
 
 def correct(stmt: dict, fact: dict) -> bool:
+    """Against T17's gold graph where it has the row's facts; otherwise the wording check must not fail."""
     if stmt.get("construct") == "validity" and fact.get("validity_kind"):
         return KIND_IRI.get(stmt.get("kind")) == fact["validity_kind"] and (
             not fact.get("date") or stmt.get("date") == fact["date"])
     if stmt.get("construct") == "amendment" and fact.get("operations"):
         return OP_CODE.get(stmt.get("kind")) in fact["operations"]
-    return True
+    return wording_ok(stmt) is not False
 
 
 def credit(gs: pd.DataFrame, statements: list[dict], facts: dict[str, dict]) -> pd.DataFrame:
