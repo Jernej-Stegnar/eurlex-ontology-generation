@@ -108,10 +108,11 @@ def revise_ontologies(
     vocabulary_path: str | None = None,
     seed: int | None = None,
     drop_recitals: bool = False,
+    rule_quote: bool = False,       # T19 3.1a: keep the rules' verbatim quotes in the revision schema
 ) -> pd.DataFrame:
 
     rendered_system_prompt = render_prompt(system_prompt, vocabulary_path)
-    schema_model = build_ontology_model(vocabulary_path) if json_mode else None
+    schema_model = build_ontology_model(vocabulary_path, rule_quote=rule_quote) if json_mode else None
 
     def _normalize(ontology: dict) -> tuple[dict, list]:
         # A revision can re-add recital rules (e.g. on a reviewer's suggestion): drop them again.

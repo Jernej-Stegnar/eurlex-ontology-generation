@@ -30,6 +30,7 @@ def create_pipeline(**kwargs) -> Pipeline:
                 "params:ontology_revision.vocabulary_path",
                 "params:ontology_revision.seed",
                 "params:ontology_revision.drop_recital_rules",
+                "params:ontology_revision.rule_quote",
             ],
             outputs="ontology_revised",
             name="revise_ontologies_node",

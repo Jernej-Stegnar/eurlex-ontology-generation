@@ -235,6 +235,8 @@ def normalize_chunk_ontology(onto: dict, vocab: Vocabulary | None = None,
                 new_rule["assigner"] = rule["assigner"]
             if rule.get("provision"):
                 new_rule["provision"] = rule["provision"]
+            if str(rule.get("quote") or "").strip():          # T19 3.1a: verbatim quote, kept as written
+                new_rule["quote"] = str(rule["quote"])
             # T16 P4 extension fields: kept only when they say something (absent in the A2 schema)
             if rule.get("constraint_logic") in ("or", "xone") and len(constraints) >= 2:
                 new_rule["constraint_logic"] = rule["constraint_logic"]

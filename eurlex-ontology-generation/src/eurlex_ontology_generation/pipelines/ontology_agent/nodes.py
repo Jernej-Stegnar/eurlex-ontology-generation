@@ -77,7 +77,8 @@ def agent_extract_batch(
         max_submits=agent.get("max_submits", 3), vocabulary_path=vocabulary_path,
         skills_dir=agent.get("skills_dir"), memory_dir=agent.get("memory_dir"),
         traces_dir=agent.get("traces_dir"), nonfit_tool=agent.get("nonfit_tool", False),
-        nonfit_dir=agent.get("nonfit_dir"), run_name=agent.get("run_name", "") or "", llm=llm)
+        nonfit_dir=agent.get("nonfit_dir"), run_name=agent.get("run_name", "") or "", llm=llm,
+        rule_quote=bool(agent.get("rule_quote", False)))
     catalog_version = ""
     if agent.get("eo_catalog_dir"):                # T16 P4: approved extension constructs
         from ...nonfit.catalog import guidance, load_catalog

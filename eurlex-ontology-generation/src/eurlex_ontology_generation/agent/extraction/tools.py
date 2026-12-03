@@ -23,6 +23,7 @@ from ...pipelines.ontology_review.ontology_checks import run_deterministic_check
 from ...utils.entity_linking import Gazetteer
 from ...utils.llm_client import inline_refs
 from ...utils.ontology_normalize import normalize_chunk_ontology
+from ...utils.ontology_schema import RULE_QUOTE_MIN_WORDS
 from ...utils.vocabulary import Vocabulary
 from .library import Library
 from .memory import ActMemory
@@ -226,6 +227,14 @@ def _harness_findings(onto: dict, chunk_text: str) -> list[dict]:
                                  "message": f"rights_model.{kind}[{i}] ({r.get('action_label')}): none of its words "
                                             "appear in the current chunk. Keep only rules stated in this chunk; "
                                             "rules from neighbouring chunks belong to those chunks."})
+            if "quote" in r:                                     # T19 3.1a: rule quotes (schema with rule_quote)
+                q = str(r.get("quote") or "")
+                if len(norm(q).split()) < RULE_QUOTE_MIN_WORDS or not is_anchored(q, chunk_text):
+                    findings.append({"code": "rule_quote", "severity": "warning",
+                                     "message": f"rights_model.{kind}[{i}] ({r.get('action_label')}): quote is not "
+                                                f"at least {RULE_QUOTE_MIN_WORDS} words copied exactly from the "
+                                                "current chunk. Copy the words that state the rule verbatim; if no "
+                                                "sentence of this chunk states it, drop the rule."})
     for i, s in enumerate(onto.get("eo_statements") or []):      # T16 P4 extension statements
         q = str(s.get("quote", ""))
         if len(norm(q).split()) < 6 or not is_anchored(q, chunk_text):

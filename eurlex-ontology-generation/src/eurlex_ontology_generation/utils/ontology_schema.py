@@ -43,6 +43,9 @@ EO_KINDS = ("entry_into_force", "application", "end_of_validity", "addition", "r
             "material", "temporal", "circumvention")
 
 
+RULE_QUOTE_MIN_WORDS = 6        # T19 3.1a: same floor as eo_statements quotes and report_nonfit
+
+
 def _eo_statement_model(constructs: tuple[str, ...]) -> type[BaseModel]:
     return create_model(
         "EoStatement",
@@ -57,12 +60,15 @@ def _eo_statement_model(constructs: tuple[str, ...]) -> type[BaseModel]:
 
 
 @lru_cache(maxsize=8)
-def build_ontology_model(vocabulary_path: str | None = None, constructs: tuple[str, ...] = ()) -> type[BaseModel]:
+def build_ontology_model(vocabulary_path: str | None = None, constructs: tuple[str, ...] = (),
+                         rule_quote: bool = False) -> type[BaseModel]:
     """Return the OntologyExtraction model for the given vocabulary file.
 
     ``constructs`` (T16 P4): approved extension constructs to add. Statement constructs add a top-level
     ``eo_statements`` list; ``constraint_logic`` and ``parties`` add optional rule fields. Empty = the schema
     the pipeline and agent A2 use, unchanged.
+    ``rule_quote`` (T19 lever 3.1a, off by default): every rule carries ``quote``, the provision's words copied
+    verbatim from the chunk (>= RULE_QUOTE_MIN_WORDS words), so a later pass can check it against the text.
     """
     vocab: Vocabulary = load_vocabulary(vocabulary_path)
     statement_constructs = tuple(c for c in constructs if c not in ("constraint_logic", "parties"))
@@ -105,6 +111,10 @@ def build_ontology_model(vocabulary_path: str | None = None, constructs: tuple[s
     if "parties" in constructs:
         rule_fields["parties"] = (list[str], Field(
             default_factory=list, description="All parties that hold this duty jointly, when there are several."))
+    if rule_quote:
+        rule_fields["quote"] = (str, Field(description=(
+            f"The words of the provision that state this rule, copied exactly from the current chunk "
+            f"(at least {RULE_QUOTE_MIN_WORDS} words, one sentence or less).")))
     Rule = create_model("Rule", **rule_fields)
     RightsModel = create_model(
         "RightsModel",
