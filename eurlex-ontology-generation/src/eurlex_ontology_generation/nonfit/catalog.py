@@ -181,6 +181,10 @@ def guidance(catalog: Catalog, max_example_chars: int = 220) -> str:
         "them over, and a rule never loses a constraint because a statement holds it.",
         "A provision that grants or keeps a right for a party ('may', 'without prejudice to the right of ... to "
         "...') is still extracted as a permission for that party, even when a statement also records it.",
+        "So is a provision that lifts or relaxes another rule ('... shall be suspended until <date>', '... shall "
+        "not apply to ...', 'by way of derogation from ...'): extract the permission for the party it relieves, "
+        "with its dates and conditions; an exception or validity statement records the link, it never replaces "
+        "the permission.",
     ]
     for key in catalog.constructs:
         spec = CONSTRUCTS[key]
