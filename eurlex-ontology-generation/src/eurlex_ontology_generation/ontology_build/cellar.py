@@ -61,10 +61,10 @@ NO_TERM = {
         "validity", "Intermediate deadline set by the act; eo:ValidityKind has no deadline value.", ""),
     "cdm:directive_date_transposition": (
         "validity", "Transposition deadline of a directive; eo:ValidityKind has no transposition value.", ""),
-    "cdm:resource_legal_in-force": (
-        "validity", "In force today (Cellar computes it from the dates); a status on the retrieval day, not a fact "
-        "of the act as enacted; no approved term.", ""),
 }
+# Not logged at all (Jernej 2026-12-03): Cellar's in-force flag is a status it computes from the dates on the
+# retrieval day, not a fact of the act, so it is noise in the non-fit queue.
+SKIPPED = {"cdm:resource_legal_in-force"}
 _CODE = re.compile(r"\{([^|}]+)\|([^}]*)\}")
 _MONTHS = ("January February March April May June July August September October November December").split()
 
@@ -234,16 +234,13 @@ def extract(facts: dict) -> tuple[list[dict], list[dict]]:
             unmapped.append({"celex": celex, "prop": prop, "value": a["tgt"], "date": iso(a["tgt"]),
                              "comment": "; ".join(extra), "article": article_of(comment),
                              "category": cat, "why": why, "suggested": sug})
-    # Direct values that no axiom describes (an entry-into-force date without a date type, in-force flags).
+    # Direct values that no axiom describes: an entry-into-force date without a date type. In-force flags
+    # (SKIPPED) are left out.
     for d in facts.get("direct", []):
         if d["p"] == P_EIF and d["o"] not in eif_axiom_dates:
             unmapped.append({"celex": celex, "prop": P_EIF, "date": iso(d["o"]), "value": d["o"], "comment": "",
                              "article": "", "category": "validity", "suggested": "",
                              "why": "Entry-into-force value without a date type; kind unknown."})
-        elif d["p"] == "cdm:resource_legal_in-force":
-            cat, why, sug = NO_TERM[d["p"]]
-            unmapped.append({"celex": celex, "prop": d["p"], "value": d["o"], "date": "", "comment": "",
-                             "article": "", "category": cat, "why": why, "suggested": sug})
     return _merge_amendments(mapped), unmapped
 
 

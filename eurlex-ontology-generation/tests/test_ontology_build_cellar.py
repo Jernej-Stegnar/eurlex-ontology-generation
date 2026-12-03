@@ -70,8 +70,8 @@ def test_mapping_uses_only_approved_terms_and_logs_the_rest():
     assert am[0]["date"] == "2099-01-21" and am[0]["modifying"] == "ART:1 PNT:5"
     assert {u["prop"] for u in unmapped} == {
         "cdm:resource_legal_date_entry-into-force", "cdm:directive_date_transposition",
-        "cdm:resource_legal_derogates_resource_legal", "cdm:resource_legal_in-force"}
-    assert len(unmapped) == 4
+        "cdm:resource_legal_derogates_resource_legal"}   # in-force flag is skipped, not logged
+    assert len(unmapped) == 3
     pe = next(u for u in unmapped if u["prop"].endswith("entry-into-force"))
     assert pe["category"] == "validity" and pe["suggested"] == "eo:entryIntoForce"
 
@@ -80,7 +80,7 @@ def test_graph_is_valid_consistent_and_labelled_as_cellar():
     b = CellarBuilder(retrieved="2099-12-01")
     st = b.add_act(FACTS)
     assert st == {"validity": 2, "validity_entryIntoForce": 1, "validity_application": 1, "validity_endOfValidity": 0,
-                  "amendment": 2, "nonfit": 4}
+                  "amendment": 2, "nonfit": 3}
     g = b.graph
     eif = POL["fact/cellar/32099L0001/entryIntoForce-1"]
     assert (eif, EO.onDate, Literal("2099-01-21", datatype=XSD.date)) in g
