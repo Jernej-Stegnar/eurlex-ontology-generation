@@ -73,6 +73,22 @@ def cmd_verify(a) -> None:
         print(f"derived run {a.out_om}: {len(new)} chunks changed (omits added as constraints)")
 
 
+def cmd_actors(a) -> None:
+    from . import actors as A
+    backend, model, cache = _setup(a)
+    chunks = _chunks(a)
+    changes = A.resolve_run(chunks, backend, model, cache)
+    rows = pd.DataFrame(A.as_rows(changes))
+    rows.to_csv(Path(a.report) / "actors.csv", index=False, encoding="utf-8")
+    counts = rows.step.value_counts().to_dict() if len(rows) else {}
+    print(json.dumps({"chunks": len(chunks), "rules_touched": len(rows), "steps": counts}, ensure_ascii=False))
+    if a.out:
+        new = A.apply(chunks, changes)
+        write_derived(a.base, a.out, new, {"pass": "actors", "prompt": A.PROMPT_VERSION, "model": model,
+                                          "commit": _head(), "steps": counts, "chunks_changed": len(new)})
+        print(f"derived run {a.out}: {len(new)} chunks changed")
+
+
 def cmd_eval_verify(a) -> None:
     """Verdict buckets against gold: join verify_rules.csv with the base run's scored rules (chunk_judged.csv)."""
     v = pd.read_csv(a.checks, dtype=str).fillna("")
@@ -128,6 +144,11 @@ def main(argv=None) -> None:
     p.add_argument("--out-ua", default="", help="derived run: unsupported and absent rules dropped")
     p.add_argument("--out-om", default="", help="derived run: omitted conditions added as constraints (no LLM)")
     p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser("actors")
+    common(p)
+    p.add_argument("--out", default="", help="derived run with renamed / chosen holders")
+    p.set_defaults(fn=cmd_actors)
 
     p = sub.add_parser("eval-verify")
     p.add_argument("--checks", required=True)
