@@ -29,7 +29,7 @@ def _setup(a) -> tuple[dict, str, JsonCache]:
     report.mkdir(parents=True, exist_ok=True)
     os.environ["LLM_USAGE_LOG"] = str(report / "llm_usage.jsonl")
     os.environ["LLM_SPEND_CAP_USD"] = str(a.cap)
-    backend = claude_backend(a.base)
+    backend = claude_backend(a.backend_run or a.base)
     if a.workers:
         backend["max_workers"] = a.workers
     return backend, a.model, JsonCache(a.cache or report / "cache.jsonl")
@@ -89,6 +89,34 @@ def cmd_actors(a) -> None:
         print(f"derived run {a.out}: {len(new)} chunks changed")
 
 
+def cmd_relations(a) -> None:
+    """Links only (rules unchanged, so M1-M3 cannot move): report links.csv, SHACL summary and the link metric."""
+    import glob
+
+    from . import relations as L
+    backend, model, cache = _setup(a)
+    chunks = _chunks(a)
+    embed = {"provider": "ollama", "base_url": a.ollama} if a.ollama else {}
+    rep = L.link_run(chunks, backend, model, cache, embed, use_llm=not a.no_llm)
+    report = Path(a.report)
+    tag = "derive" if a.no_llm else "full"
+    pd.DataFrame([vars(lk) for lk in rep.links]).to_csv(report / f"links_{tag}.csv", index=False, encoding="utf-8")
+    pd.DataFrame([{k: v for k, v in vars(x).items() if k != "rule"} for x in rep.located]).to_csv(
+        report / f"located_{tag}.csv", index=False, encoding="utf-8")
+    out = {"rules": len(rep.located), "exception_candidates": len(rep.candidates), "links": len(rep.links),
+           "by_how": pd.Series([lk.how for lk in rep.links]).value_counts().to_dict() if rep.links else {},
+           "unrelated_verdicts": rep.unrelated, "external_derogations": len(rep.external), "dropped": len(rep.dropped)}
+    if rep.links:
+        out["shacl"] = L.shacl_check(rep)
+    if a.judged:
+        judged = pd.read_csv(a.judged, dtype=str).fillna("")
+        gold = pd.concat([pd.read_csv(f, dtype=str) for f in sorted(glob.glob(f"{a.gold_dir}/3*.csv"))]).fillna("")
+        out["metric"] = L.link_metric(rep.links, judged, gold)
+    txt = json.dumps(out, indent=2, ensure_ascii=False)
+    print(txt)
+    (report / f"relations_{tag}.json").write_text(txt, encoding="utf-8")
+
+
 def cmd_eval_verify(a) -> None:
     """Verdict buckets against gold: join verify_rules.csv with the base run's scored rules (chunk_judged.csv)."""
     v = pd.read_csv(a.checks, dtype=str).fillna("")
@@ -137,6 +165,8 @@ def main(argv=None) -> None:
         p.add_argument("--model", default="claude-sonnet-5-5")
         p.add_argument("--workers", type=int, default=0)
         p.add_argument("--only", default="", help="file with one chunk id per line (spot test)")
+        p.add_argument("--backend-run", default="", help="take the Claude backend block from this run's conf_env "
+                                                          "(for a base run made with another provider)")
 
     p = sub.add_parser("verify")
     common(p)
@@ -149,6 +179,14 @@ def main(argv=None) -> None:
     common(p)
     p.add_argument("--out", default="", help="derived run with renamed / chosen holders")
     p.set_defaults(fn=cmd_actors)
+
+    p = sub.add_parser("relations")
+    common(p)
+    p.add_argument("--no-llm", action="store_true", help="derive step only (cross-references), no LLM, no embeddings")
+    p.add_argument("--ollama", default="http://localhost:11435", help="Ollama base URL for all-minilm ('' = none)")
+    p.add_argument("--judged", default="", help="the run's scores_v3/<name>_dev_chunk_judged.csv (link metric)")
+    p.add_argument("--gold-dir", default="E:/EurLex/Claude/results/eval/gold_dev")
+    p.set_defaults(fn=cmd_relations)
 
     p = sub.add_parser("eval-verify")
     p.add_argument("--checks", required=True)
