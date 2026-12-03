@@ -144,6 +144,56 @@ def test_verify_buckets_apply_and_omits(tmp_path, monkeypatch):
     assert chunk.ontology["rights_model"]["permissions"][0]["constraints"] == []   # input not mutated
 
 
+def test_repair_structures_omits_with_guards_and_keeps_rule_ids(tmp_path, monkeypatch):
+    from eurlex_ontology_generation.postpass import repair_rules as R
+    cid = f"{CELEX}_1"
+    chunk = Chunk(cid, CELEX, TEXT3,
+                  _onto({"permissions": [_rule("postpone_notification", action="postpone", obj="the notification")],
+                         "duties": [_rule("notify_measures", obj="the measures"),
+                                    _rule("publish_report", action="publish")]}), "candidate")
+    checks = [  # rule 0 and 1 flagged; rule 2 is unsupported, so its finding is ignored (as in OM)
+        {"rid": f"{cid}#0", "chunk_id": cid, "kind": "permissions", "index": "0", "verdict": "supported",
+         "omits": "until 2021 ; by way of derogation from Article 2(1)"},
+        {"rid": f"{cid}#1", "chunk_id": cid, "kind": "duties", "index": "0", "verdict": "supported",
+         "omits": "by 31 December 2019"},
+        {"rid": f"{cid}#2", "chunk_id": cid, "kind": "duties", "index": "1", "verdict": "unsupported",
+         "omits": "something"}]
+    answer = {"patches": [
+        {"number": 1, "add_constraints": [
+            {"left_operand": "dateTime", "operator": "lteq", "right_operand": "2021", "unit": ""},
+            {"left_operand": "legalBasis", "operator": "eq", "right_operand": "Article 2(1)", "unit": ""}],
+         "action_object": "the notification of secret budgets", "note": ""},          # stray words: refused
+        {"number": 2, "add_constraints": [
+            {"left_operand": "dateTime", "operator": "lteq", "right_operand": "31 December 2019", "unit": ""},
+            {"left_operand": "dateTime", "operator": "lteq", "right_operand": "31 December 2019", "unit": ""}],
+         "action_object": "the notification of the measures", "note": ""},
+        {"number": 3, "add_constraints": [
+            {"left_operand": "condition", "operator": "eq", "right_operand": "x", "unit": ""}]}]}
+    prompts = []
+
+    def fake(backend, model, system, prompt, *a, **kw):
+        prompts.append(prompt)
+        assert "dateTime" in system and "legalBasis" in system
+        return LLMResult(json.dumps(answer), "stop", 10, 10)
+    monkeypatch.setattr(R, "llm_chat", fake)
+    new, reps = R.repair_run([chunk], checks, {}, "m", JsonCache(tmp_path / "cache.jsonl"))
+    assert len(prompts) == 1 and "FINDING: until 2021" in prompts[0] and "FINDING: something" not in prompts[0]
+    by = {r.rid: r for r in reps}
+    assert set(by) == {f"{cid}#0", f"{cid}#1"}
+    o = new[cid]
+    perm, duty = o["rights_model"]["permissions"][0], o["rights_model"]["duties"][0]
+    assert [c["left_operand"] for c in perm["constraints"]] == ["dateTime", "legalBasis"]
+    assert perm["action_object"] == "the notification" and by[f"{cid}#0"].rejected[0]["why"].startswith("words")
+    assert [c["right_operand"] for c in duty["constraints"]] == ["2019-12-31"]   # duplicate dropped, date parsed
+    assert duty["action_object"] == "the notification of the measures"
+    assert o["rights_model"]["duties"][1]["constraints"] == []                   # unsupported rule untouched
+    assert [r["action_label"] for _, _, _, r in iter_rules(o)] == \
+        [r["action_label"] for _, _, _, r in iter_rules(chunk.ontology)]         # same rules, same order: ids hold
+    assert chunk.ontology["rights_model"]["duties"][0]["constraints"] == []      # input not mutated
+    R.repair_run([chunk], checks, {}, "m", JsonCache(tmp_path / "cache.jsonl"))  # served from the cache
+    assert len(prompts) == 1
+
+
 # ------------------------------------------------------------------ 3.2 actors
 def test_actor_list_renames_variants_and_asks_only_for_suspects(tmp_path, monkeypatch):
     o = _onto({"duties": [_rule("notify_measures", party="Member_State"), _rule("x_report", party="ConsentTool"),

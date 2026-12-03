@@ -5,6 +5,7 @@ folder(s) the frozen scorer reads. No extraction call is made; only the pass's o
       --base E:/EurLex/runs/<base run> --report E:/EurLex/runs/<report folder> \
       --out-u E:/EurLex/runs/<derived, unsupported dropped> [--out-ua <derived, unsupported + absent dropped>] \
       [--only <chunk ids file>] --cap 3 --env-file E:/EurLex/.secrets/anthropic.env
+  ... derived repair --base <run> --checks <verify report>/verify_rules.csv --report <folder> --out <derived> --cap 2
 
 Every call goes into <report>/llm_usage.jsonl and is refused once its cost reaches --cap (LLM_SPEND_CAP_USD).
 Answers are cached in <report>/cache.jsonl (or --cache), so a spot test's calls are reused by the full run.
@@ -71,6 +72,27 @@ def cmd_verify(a) -> None:
         new = V.apply_omits(chunks, checks)
         write_derived(a.base, a.out_om, new, {**meta, "added": "omits as condition constraint", "chunks_changed": len(new)})
         print(f"derived run {a.out_om}: {len(new)} chunks changed (omits added as constraints)")
+
+
+def cmd_repair(a) -> None:
+    """Structured repair of the verify pass's omitted conditions (reads its verify_rules.csv; no verify call)."""
+    from . import repair_rules as R
+    backend, model, cache = _setup(a)
+    chunks = _chunks(a)
+    checks = pd.read_csv(a.checks, dtype=str).fillna("").to_dict("records")
+    new, reports = R.repair_run(chunks, checks, backend, model, cache)
+    rows = pd.DataFrame(R.as_rows(reports))
+    rows.to_csv(Path(a.report) / "repair_rules.csv", index=False, encoding="utf-8")
+    counts = rows.status.value_counts().to_dict() if len(rows) else {}
+    summary = {"chunks_called": len({r.chunk_id for r in reports}), "rules_flagged": len(rows), "status": counts,
+               "constraints_added": int(sum(len(r.added) for r in reports)),
+               "objects_widened": int(sum(1 for r in reports if r.new_object)),
+               "rejected": int(sum(len(r.rejected) for r in reports)), "chunks_changed": len(new)}
+    print(json.dumps(summary, ensure_ascii=False))
+    if a.out:
+        write_derived(a.base, a.out, new, {"pass": "repair_rules", "prompt": R.PROMPT_VERSION, "model": model,
+                                          "commit": _head(), "checks": str(a.checks), **summary})
+        print(f"derived run {a.out}: {len(new)} chunks changed")
 
 
 def cmd_actors(a) -> None:
@@ -174,6 +196,12 @@ def main(argv=None) -> None:
     p.add_argument("--out-ua", default="", help="derived run: unsupported and absent rules dropped")
     p.add_argument("--out-om", default="", help="derived run: omitted conditions added as constraints (no LLM)")
     p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser("repair")
+    common(p)
+    p.add_argument("--checks", required=True, help="the verify pass's verify_rules.csv for the same base run")
+    p.add_argument("--out", default="", help="derived run with the omitted conditions repaired")
+    p.set_defaults(fn=cmd_repair)
 
     p = sub.add_parser("actors")
     common(p)
