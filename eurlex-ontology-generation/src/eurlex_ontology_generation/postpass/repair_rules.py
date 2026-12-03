@@ -14,7 +14,7 @@ Patches, not rewritten rules: type, holder and action stay as they are, no rule 
 so the scorer's rule ids (``<chunk_id>#<n>``) and the paired comparison against the base stay valid. Guards,
 deterministic: a constraint is structured by the normalizer's own step (``Vocabulary.structure_constraint``) and
 skipped when empty or already on the rule; a new target is kept only when every word of it is in the passage or
-in the old target and it is not a sentence (the normalizer's ``is_sentence_object``). Everything rejected is
+in the old target (connecting words such as "being", "which" excepted) and it is not a sentence (the normalizer's ``is_sentence_object``). Everything rejected is
 reported.
 """
 from __future__ import annotations
@@ -118,6 +118,10 @@ class RuleRepair:
 
 
 _WORD = re.compile(r"[a-z0-9]+")
+# Connecting words a noun phrase needs that the passage may not use in that spot; the grounding check is about
+# content words (dev spot, 2026-12-03: "these debt instruments, being securitised debt ..." refused for "being").
+FUNCTION_WORDS = {"a", "an", "the", "of", "to", "in", "on", "for", "by", "with", "from", "and", "or", "as", "at",
+                  "that", "which", "who", "whose", "being", "its", "their", "such", "these", "those", "this", "any"}
 
 
 def _words(text: str) -> set[str]:
@@ -130,7 +134,7 @@ def object_ok(new: str, old: str, passage: str) -> str:
         return "sentence"
     if len(new.split()) > MAX_OBJECT_WORDS:
         return "too long"
-    stray = _words(new) - _words(passage) - _words(old)
+    stray = _words(new) - _words(passage) - _words(old) - FUNCTION_WORDS
     if stray:
         return "words not in passage: " + ", ".join(sorted(stray))
     if new.strip().lower() == old.strip().lower():
