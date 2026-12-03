@@ -50,5 +50,23 @@ Then `paired_compare.py` to see whether a difference is beyond noise (±6 points
 - Same chunk, same seed can still give different text on a rerun (seen on local Ollama); compare runs on metrics, not on bytes.
 - If the chunking changes (for example a new chunk size), the batch ids in `evaluation/samples/t3_sample.csv` no longer point at the same acts: recompute `bmin`/`bmax` for each CELEX before running.
 
+## 7. Running on Claude instead of DeepSeek
+Everything above works the same with the Claude backend; only the env, the key and the money check differ.
+```
+uv sync --extra reasoner --extra dev --extra agent --extra claude
+uv run --no-sync python scripts/make_api_env.py --env api_claude --backend claude --model claude-sonnet-5-5 \
+    --agent-skills-dir agent_skills_lib002
+export ANTHROPIC_ENV_FILE=/path/outside/repo/anthropic.env      # one line: ANTHROPIC_API_KEY=sk-ant-...
+uv run --no-sync python scripts/claude_preflight.py --env api_claude --out ../../eurlex-runs/claude-preflight
+SPEND_CAP_USD=12 RUNS_DIR=../../eurlex-runs bash /tmp/run_sample.sh . fix5-claude api_claude
+SPEND_CAP_USD=8 MODE=agent RUNS_DIR=../../eurlex-runs bash /tmp/run_sample.sh . agent-claude api_claude
+```
+- **Model**: `claude-sonnet-5-5` with thinking off (`thinking: {type: between_tools}`, Sonnet 5.5's lowest setting; `disabled` is rejected) and `effort: medium` (`--effort low|medium|high`). The same profile drives generation, review, revision, the agent and the alias pair judge.
+- **Not like DeepSeek**: the Claude API accepts no `temperature` and no `seed`, so the steps' 0.1 / 42 are ignored and runs are not seed-pinned (expect more run-to-run variation; calibrate noise before paired comparisons). Forced tool choice is rejected, so the agent's last two "submit only" turns send `tool_choice: auto` plus a system notice naming `submit_ontology`.
+- **Structured output** is enforced by the decoder (`output_config.format`), unlike DeepSeek's `json_object`; if a schema is ever rejected, the call falls back to the schema in the system prompt (logged once).
+- **Prompt caching**: the system prompt (and the agent's growing history) is cached; cache reads cost 0.05× input on Sonnet 5.5.
+- **Money**: Anthropic has no balance endpoint. Every API call (any provider) is written to `<run folder>/llm_usage.jsonl`; `scripts/llm_spend.py` prices it (`utils/llm_pricing.py`). `SPEND_CAP_USD` is required for Claude envs: the driver stops before the next act once the spend reaches it, and each call is refused past it (`LLM_SPEND_CAP_USD`). A workspace spend limit in the Claude Console is the outer cap.
+- **Scorer**: the frozen scorer's LLM judge still calls DeepSeek (`evaluation/scorer/judge.py`); scoring a Claude run needs the DeepSeek key unless a new judge version is calibrated.
+
 ## 6. The extraction agent in brief
 `--mode agent` runs `pipelines/ontology_agent`: per chunk, an LLM loop (at most 12 turns, the last 2 may only submit) with 11 tools: act outline, read any chunk of the act, neighbouring chunks, keyword search in the act, the act's definitions, gazetteer lookup of known bodies, act memory read/write (definitions, entity names, open cross-references, rules from earlier chunks), load a skill, check a draft, and submit. Submissions are checked against the schema (at most 3; the last valid one is kept). It writes the same `ontology_candidates/revisions/reviews` tables as the pipeline, so merge, export and the scorer work unchanged. Config: `conf/base/parameters_ontology_agent.yml`; code: `src/eurlex_ontology_generation/agent/extraction/`. Skills are read-only during runs; `agent/extraction/reflect.py` (the learning phase) turns scored errors into new skills and lessons.
