@@ -92,6 +92,14 @@ ontology_generation:
     "shall not" is a prohibition, never a duty. One sentence can state several rules (e.g. "X shall inform Y and may suspend Z": a duty and a permission).
     Sentences about entry into force, the date of application or the addressees are not rules.
     Each rule has an action, a party (who holds the permission/prohibition/duty), optionally an assigner (who grants or imposes it), an asset (what the action applies to) and constraints.
+
+    RULE TYPE. Choose the list from the verb of the sentence, never from its topic:
+    - "shall", "must", "is required to", "shall ensure", "shall notify", "shall lay down" -> duties.
+    - "shall not", "must not", "may not", "is prohibited", "no ... shall" -> prohibitions.
+    - "may", "is authorised to", "is allowed to", "is approved", "by way of derogation ... may" -> permissions.
+    - "shall not apply" or "except where" that lifts an obligation -> permissions (being excused from that obligation).
+    - Not a rule, leave it out: definitions, scope ("This Regulation applies to"), entry into force or application dates, amending instructions ("Article 3 is replaced by"), "This Decision is addressed to", descriptions.
+    Check every rule before writing it: a prohibition needs a negation (not, no, prohibited) in the sentence; "shall" without a negation is a duty, not a prohibition; "may" is a permission, never a duty.
     Permission, Prohibition, Duty, Constraint, Policy, Assignee and Target are ODRL structure: NEVER create classes with these words in their name (no "AuditDuty", no "AccessPermissionTarget"). Express them as rules instead.
 
     CLASSES. Every class has:
@@ -100,7 +108,7 @@ ontology_generation:
     {upper_ontology}
     - kind: "individual" for ONE named thing (Latvia, the European Commission, the European Globalisation Adjustment Fund, Regulation (EU) No 1309/2013); "class" for a KIND of thing (Member State, application, financial contribution). Countries, institutions, bodies and named funds or programmes are ALWAYS individuals.
 
-    ACTIONS. "action" is one canonical verb from: {actions}. Use "other" only if none fits. Always also give "action_label": the action as worded in the text, snake_case (e.g. provide_financial_contribution).
+    ACTIONS. "action" is one canonical verb from: {actions}. Use "other" only if none fits. Always also give "action_label": the action as worded in the text, snake_case verb plus object.
 
     CONSTRAINTS. Each constraint is {{left_operand, operator, right_operand, unit}}:
     - left_operand from: {left_operands}
@@ -131,42 +139,44 @@ ontology_generation:
   user_prompt_template: |
     Analyze the following EUR-Lex legal text fragment and extract an ODRL-aligned ontology.
 
-    Return ONLY a single valid JSON object with this structure (a template: replace every <...>; constraints and rule lists may be empty):
+    Return ONLY a single valid JSON object with this structure. Every value in <angle brackets> is a PLACEHOLDER that describes what goes there: replace it with content taken from the EUR-Lex text below, or leave the list out/empty if the text has nothing of that kind. Never copy a placeholder, and never output a rule, amount or date that is not in the text.
 
     {{
       "ontology_name": "<ShortUniqueName>",
-      "description": "<one sentence, max 200 characters>",
+      "description": "<short explanation of what this fragment covers>",
       "odrl_alignment": {{
         "core_entities": ["Asset", "Party", "Permission", "Prohibition", "Duty", "Constraint"],
-        "extensions": ["<each Legal_extension class name>"]
+        "extensions": ["<name of each Legal_extension class>"]
       }},
       "classes": [
-        {{"name": "<Name_from_the_text>", "type": "<Party|Asset|Legal_extension>", "is_a": "<parent from the upper ontology>", "kind": "<individual|class>", "description": "<one sentence from the text>", "evidence": "<words of the text naming it, copied verbatim>"}}
+        {{"name": "<NameAsInText>", "type": "<one core type>", "is_a": "<one parent from the upper ontology>", "kind": "<individual or class>", "description": "<definition grounded in the text>", "evidence": "<words of the text naming it, copied verbatim>"}}
       ],
       "relationships": [
-        {{"source": "<ClassA>", "relation": "<relation from the list>", "target": "<ClassB>", "description": "<short>"}}
+        {{"source": "<class or individual>", "relation": "<one allowed relation>", "target": "<class or individual>", "description": "<relationship as stated in the text>"}}
       ],
       "rights_model": {{
         "permissions": [
-          {{"action": "<canonical action>", "action_label": "<verb_object_after_MAY>", "party": "<ClassName of who MAY act>", "assigner": "", "asset": "<ClassName>", "provision": "<article|recital|annex>",
-            "constraints": [], "evidence": "<the sentence with 'may', copied verbatim>"}}
+          {{"action": "<canonical verb>", "action_label": "<verb_object as worded in the text>", "party": "<who MAY act>", "assigner": "<who grants it, or empty>", "asset": "<what the action applies to>", "provision": "<where the rule is stated: recital only for a Whereas paragraph, annex for an Annex, else article>",
+            "constraints": [{{"left_operand": "<allowed left operand>", "operator": "<allowed operator>", "right_operand": "<value copied word for word from the text>", "unit": "<unit from the text, or empty>"}}], "evidence": "<the sentence with 'may', copied verbatim>"}}
         ],
         "prohibitions": [
-          {{"action": "<canonical action>", "action_label": "<verb_object_after_SHALL_NOT>", "party": "<ClassName of who MUST NOT act>", "assigner": "", "asset": "<ClassName>", "provision": "<article|annex>",
+          {{"action": "<canonical verb>", "action_label": "<verb_object as worded in the text>", "party": "<who MUST NOT act>", "assigner": "<who imposes it, or empty>", "asset": "<what the action applies to>", "provision": "<where the rule is stated: recital only for a Whereas paragraph, annex for an Annex, else article>",
             "constraints": [], "evidence": "<the sentence with 'shall not', copied verbatim>"}}
         ],
         "duties": [
-          {{"action": "<canonical action>", "action_label": "<verb_object_after_SHALL>", "party": "<ClassName of who MUST act>", "assigner": "", "asset": "<ClassName>", "provision": "<article|annex>",
+          {{"action": "<canonical verb>", "action_label": "<verb_object as worded in the text>", "party": "<who MUST act>", "assigner": "<who imposes it, or empty>", "asset": "<what the action applies to>", "provision": "<where the rule is stated: recital only for a Whereas paragraph, annex for an Annex, else article>",
             "constraints": [], "evidence": "<the sentence with 'shall', copied verbatim>"}}
         ]
       }},
       "legal_patterns": [
-        {{"pattern_name": "<PatternName>", "description": "<one sentence>", "entities_involved": ["<Class1>", "<Class2>"]}}
+        {{"pattern_name": "<PatternName>", "description": "<the legal interaction>", "entities_involved": ["<entity>", "<entity>"]}}
       ],
       "example_instances": [
-        {{"entity": "<ClassName>", "example_value": "<short value copied verbatim from the text>", "source_context": "<the sentence copied verbatim from the text>"}}
+        {{"entity": "<entity>", "example_value": "<short value copied from the text>", "source_context": "<the sentence it comes from, copied from the text>"}}
       ]
     }}
+
+    The structure shows ONE placeholder rule per list only to show the format. Write one rule per rule the text actually states: each list may hold none, one or many rules, and the three lists need not be the same length (a fragment with only duties has empty permissions and prohibitions). Put a constraint only for a condition, date, amount or limit written in the text; otherwise use "constraints": [].
 
     EUR-Lex text:
     {text}
