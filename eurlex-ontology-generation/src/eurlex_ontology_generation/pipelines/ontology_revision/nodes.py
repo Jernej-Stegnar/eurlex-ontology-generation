@@ -134,6 +134,7 @@ def revise_ontologies(
     max_retries: int = 2,
     repair: dict | None = None,
     missing_items: dict | None = None,
+    seed: int | None = None,
 ) -> pd.DataFrame:
     """Revise the chunks of one batch whose review requires it. After the LLM rewrites
     the ontology, every item of the review's to_add list gets an outcome, one small
@@ -172,6 +173,11 @@ def revise_ontologies(
             "segments": segments_json,
             # what the review asked to add; the next review checks it was added
             "to_add": row.get("to_add") if isinstance(row.get("to_add"), str) else "[]",
+            # Token usage of the revision call (empty when no call was made),
+            # so a cut-off answer is visible next to its status
+            "done_reason": "",
+            "prompt_tokens": 0,
+            "output_tokens": 0,
         }
 
         located = {"celex": row["CELEX"], "chunk_id": row["chunk_id"],
@@ -232,6 +238,7 @@ def revise_ontologies(
             response = llm_chat(
                 llm_backend, model, rendered_system_prompt, user_prompt, attempt_temperature,
                 schema_model=schema_model,
+                seed=seed,
                 num_ctx=num_ctx,
                 max_tokens=num_predict,
             )
@@ -257,6 +264,8 @@ def revise_ontologies(
             events.append(change("revision_failed_original_kept", str(response.done_reason),
                                  actor="llm_reviser", target="ontology"))
         done_reason = response.done_reason
+        base.update(done_reason=done_reason, prompt_tokens=response.prompt_tokens,
+                    output_tokens=response.output_tokens)
 
         extra_keys = sorted(set(revised_ontology_json) - set(expected_ontology_keys))
         revised_ontology_json, had_extra_keys = _strip_unexpected_keys(
@@ -292,6 +301,7 @@ def revise_ontologies(
             revised_ontology_json, row["text"], _json_list(base["to_add"]), missing_items,
             previous=previous_resolution, llm_backend=llm_backend, model=model, temperature=temperature,
             vocabulary_path=vocabulary_path, structured_output=json_mode, num_ctx=num_ctx, located=located,
+            seed=seed,
         )
         events += item_events
         if any(e["code"] == "missing_item_added" for e in item_events):

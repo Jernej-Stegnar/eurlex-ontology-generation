@@ -7,6 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
+from filelock import FileLock
 
 
 MANIFEST_PATH = Path(
@@ -15,6 +16,91 @@ MANIFEST_PATH = Path(
 
 # Protects the manifest when several batches run at the same time
 manifest_lock = threading.Lock()
+
+# One row per chunk and step that did not produce a clean result (cut-off
+# answer, invalid JSON, failed review or revision), appended as the run goes.
+# A chunk with no row here came through every step cleanly.
+ISSUES_PATH = Path("logs/chunk_issues.csv")
+ISSUE_COLUMNS = ["logged_at", "batch_id", "round", "step", "chunk_id", "CELEX",
+                 "status", "done_reason", "output_tokens", "detail"]
+issues_lock = threading.Lock()
+
+
+def log_chunk_issues(rows: list[dict]) -> None:
+    if not rows:
+        return
+    stamp = pd.Timestamp.now().isoformat(timespec="seconds")
+    frame = pd.DataFrame([{**{c: "" for c in ISSUE_COLUMNS}, **r, "logged_at": stamp} for r in rows],
+                         columns=ISSUE_COLUMNS)
+    with issues_lock:
+        ISSUES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_csv(ISSUES_PATH, mode="a", header=not ISSUES_PATH.exists(), index=False, encoding="utf-8")
+
+
+def _batch_rows(directory: str, batch_id: int) -> pd.DataFrame:
+    path = Path(directory) / f"part_{batch_id // 1000:03d}.csv"
+    if not path.exists():
+        return pd.DataFrame()
+    frame = pd.read_csv(path, encoding="utf-8")
+    return frame[frame["batch_id"] == batch_id]
+
+
+def _value(row, column: str, default=""):
+    value = row.get(column, default)
+    return default if pd.isna(value) else value
+
+
+# Remove this batch's reviews from `from_round` on (reviews are keyed by
+# chunk and round, so they would otherwise outlive a resumed run). Revisions
+# are keyed by chunk only and are rewritten by the next revision round.
+def purge_review_rounds(batch_id: int, from_round: int) -> None:
+    path = Path("data/04_feature/ontology_reviews") / f"part_{batch_id // 1000:03d}.csv"
+    if not path.exists():
+        return
+    with FileLock(str(path) + ".lock"):
+        reviews = pd.read_csv(path, encoding="utf-8")
+        rounds = reviews["round"].fillna(0).astype(int) if "round" in reviews.columns else 0
+        stale = (reviews["batch_id"] == batch_id) & (rounds >= from_round)
+        if stale.any():
+            reviews[~stale].to_csv(path, index=False, encoding="utf-8")
+            print(f"[batch {batch_id}] removed {int(stale.sum())} review rows from round {from_round} on",
+                  flush=True)
+
+
+# Revisions are also kept per (chunk, round) (ontology_revision persists them with
+# key ["chunk_id", "round"]) and the merge reads each chunk's latest round. A resumed
+# run that stops before the old last round would otherwise leave stale revisions of
+# later rounds that the merge would take: drop them like the review rounds above.
+def purge_revision_rounds(batch_id: int, from_round: int) -> None:
+    path = Path("data/04_feature/ontology_revisions") / f"part_{batch_id // 1000:03d}.csv"
+    if not path.exists():
+        return
+    with FileLock(str(path) + ".lock"):
+        revisions = pd.read_csv(path, encoding="utf-8")
+        if "round" not in revisions.columns:
+            return
+        stale = (revisions["batch_id"] == batch_id) & (revisions["round"].fillna(0).astype(int) >= from_round)
+        if stale.any():
+            revisions[~stale].to_csv(path, index=False, encoding="utf-8")
+            print(f"[batch {batch_id}] removed {int(stale.sum())} revision rows from round {from_round} on",
+                  flush=True)
+
+
+# Generation never fails a batch on a bad chunk, but a cut-off or invalid
+# answer must still be visible
+def check_generation_output(batch_id: int) -> list[str]:
+    rows = []
+    for _, r in _batch_rows("data/04_feature/ontology_candidates", batch_id).iterrows():
+        cut = _value(r, "done_reason") == "length"
+        invalid = str(_value(r, "ontology")).lstrip().startswith('{"error"')
+        if cut or invalid:
+            rows.append({"batch_id": batch_id, "round": 0, "step": "generation",
+                         "chunk_id": r["chunk_id"], "CELEX": r["CELEX"],
+                         "status": "truncated_output" if cut else "invalid_json",
+                         "done_reason": _value(r, "done_reason"),
+                         "output_tokens": _value(r, "output_tokens")})
+    log_chunk_issues(rows)
+    return [r["chunk_id"] for r in rows]
 
 
 # Load the persistent batch manifest
@@ -61,6 +147,7 @@ def claim_next_batch(
     state: dict,
     start_batch: int | None,
     end_batch: int | None,
+    statuses: tuple[str, ...] = ("pending", "failed"),
 ):
 
     with manifest_lock:
@@ -68,7 +155,7 @@ def claim_next_batch(
             return None
 
         mask = (
-            manifest["status"].isin(["pending", "failed"])
+            manifest["status"].isin(list(statuses))
             & ~manifest["batch_id"].isin(state["attempted"])
         )
         if start_batch is not None:
@@ -198,6 +285,14 @@ def validate_review_output(
         )
     ]
 
+    # 'invalid_ontology' does not stop the batch (the revision repairs it), but is logged
+    log_chunk_issues([
+        {"batch_id": batch_id, "round": review_round, "step": "review",
+         "chunk_id": r["chunk_id"], "CELEX": r["CELEX"], "status": r["status"],
+         "detail": _value(r, "error_reason")}
+        for _, r in batch_reviews[batch_reviews["status"].isin(["error", "invalid_ontology"])].iterrows()
+    ])
+
     if not failed_reviews.empty:
         print(
             f"Review failed for "
@@ -215,10 +310,12 @@ def validate_review_output(
 
 
 """
-Check that ontology revision produced a valid result for the batch.
+Check that ontology revision produced a result for every chunk of the batch.
 
-A revision fallback means that the LLM revision failed, so the
-batch must not be marked as completed.
+A revision fallback (cut-off or invalid answer: the previous ontology is
+kept) is a failure of that chunk only. It is logged to ISSUES_PATH and the
+batch carries on, so the other chunks still get their review rounds. Only
+missing output fails the batch.
 """
 def validate_revision_output(
     batch_id: int,
@@ -269,10 +366,17 @@ def validate_revision_output(
 
     if not failed_revisions.empty:
         print(
-            f"Revision failed for "
-            f"{len(failed_revisions)} chunk(s)."
+            f"[batch {batch_id}] round {revision_round}: revision failed for "
+            f"{len(failed_revisions)} chunk(s), previous version kept: "
+            f"{', '.join(failed_revisions['chunk_id'].astype(str))}",
+            flush=True,
         )
-        return False
+        log_chunk_issues([
+            {"batch_id": batch_id, "round": revision_round, "step": "revision",
+             "chunk_id": r["chunk_id"], "CELEX": r["CELEX"], "status": r["revision_status"],
+             "done_reason": _value(r, "done_reason"), "output_tokens": _value(r, "output_tokens")}
+            for _, r in failed_revisions.iterrows()
+        ])
 
     return True
 
@@ -286,18 +390,30 @@ def run_batch(
     batch_id: int,
     expected_count: int,
     review_rounds: int = 2,
+    from_round: int = 0,
 ) -> bool:
 
-    # Step 1: Generate candidate ontologies.
-    if run_pipeline("ontology_generation", "ontology_generation", batch_id) != 0:
-        print(f"Ontology generation failed for batch {batch_id}.")
-        return False
+    if from_round == 0:
+        # Step 1: Generate candidate ontologies.
+        if run_pipeline("ontology_generation", "ontology_generation", batch_id) != 0:
+            print(f"Ontology generation failed for batch {batch_id}.")
+            return False
+        bad = check_generation_output(batch_id)
+        if bad:
+            print(f"[batch {batch_id}] generation: cut-off or invalid output for {', '.join(bad)}", flush=True)
 
-    # Step 2: Review the generator's candidates (round 0).
-    if run_pipeline("ontology_review", "ontology_review", batch_id,
-                    {"round": 0, "source": "candidates"}, "_r0") != 0:
-        print(f"Ontology review pipeline failed for batch {batch_id}.")
-        return False
+        # Step 2: Review the generator's candidates (round 0).
+        if run_pipeline("ontology_review", "ontology_review", batch_id,
+                        {"round": 0, "source": "candidates"}, "_r0") != 0:
+            print(f"Ontology review pipeline failed for batch {batch_id}.")
+            return False
+    else:
+        # Resume: keep the candidates and round-0 reviews already on disk,
+        # drop every later review round so none of them is left stale
+        purge_review_rounds(batch_id, from_round)
+        purge_revision_rounds(batch_id, from_round)
+        print(f"[batch {batch_id}] resuming at revision round {from_round}", flush=True)
+        check_generation_output(batch_id)   # log the kept candidates' issues in this run too
 
     # The review pipeline may exit successfully even if the LLM judge
     # returned an error for one or more chunks.
@@ -310,14 +426,15 @@ def run_batch(
     # Steps 3+: revise, then re-review the revision. Even when everything is
     # approved in round 0 one revision pass runs, so that every chunk goes
     # through the deterministic normalisation before the merge.
-    for review_round in range(1, max(review_rounds, 1) + 1):
+    for review_round in range(max(from_round, 1), max(review_rounds, 1) + 1):
         if run_pipeline("ontology_revision", "ontology_revision", batch_id,
                         {"round": review_round}, f"_r{review_round}") != 0:
             print(f"Ontology revision pipeline failed for batch {batch_id}.")
             return False
 
-        # The revision pipeline can keep the original ontology when
-        # the LLM output is truncated or invalid. Detect that explicitly.
+        # The revision pipeline can keep the original ontology when the LLM
+        # output is truncated or invalid; that is logged per chunk, and only
+        # missing output stops the batch.
         if not validate_revision_output(batch_id=batch_id, expected_count=expected_count,
                                         revision_round=review_round):
             print(f"Ontology revision validation failed for batch {batch_id}.")
@@ -410,6 +527,14 @@ def parse_arguments() -> argparse.Namespace:
         default=None,
         help="Only process batches with batch_id <= this value.",
     )
+    parser.add_argument(
+        "--from-round",
+        type=int,
+        default=0,
+        help="Resume at this revision round (>= 1), keeping the candidates and round-0 "
+             "reviews on disk; later review rounds are discarded and redone. Completed "
+             "batches in the range are processed again.",
+    )
 
     return parser.parse_args()
 
@@ -437,7 +562,8 @@ def main() -> None:
     def worker() -> None:
         while True:
             claimed = claim_next_batch(
-                manifest, state, args.start_batch, args.end_batch
+                manifest, state, args.start_batch, args.end_batch,
+                ("pending", "failed", "completed") if args.from_round else ("pending", "failed"),
             )
             if claimed is None:
                 return
@@ -449,6 +575,7 @@ def main() -> None:
                     batch_id=batch_id,
                     expected_count=expected_count,
                     review_rounds=args.review_rounds,
+                    from_round=args.from_round,
                 )
             except Exception as exc:
                 print(f"[batch {batch_id}] exception: {exc}", flush=True)
