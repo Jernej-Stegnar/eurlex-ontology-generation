@@ -68,6 +68,8 @@ def test_catalog_replays_decisions_and_switches_constructs():
     g = guidance(cat)
     assert 'construct "validity"' in g and "This Directive shall apply from 1 May 2020." in g and "scope" not in g
     assert "IN ADDITION" in g and cat.version in g
+    assert "dates and conditions on the rule as constraints" in g and "never takes them over" in g
+    assert "without prejudice to the right of" in g and "still extracted as a permission" in g
     assert build_catalog([v], [], cases).constructs == [] and guidance(build_catalog([v], [], cases)) == ""
     assert affected_chunks(cat, {"c1": ("32099L0001", "x. This Directive shall apply from 1 May 2020. y"),
                                  "c2": ("32099L0001", "other")}) == {"c1": ["k1"]}

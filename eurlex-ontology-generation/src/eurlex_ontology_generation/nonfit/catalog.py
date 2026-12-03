@@ -176,6 +176,11 @@ def guidance(catalog: Catalog, max_example_chars: int = 220) -> str:
         "to the rules you extract, never instead of them: a provision that is also a duty, permission or "
         "prohibition is still extracted as that rule. Each statement needs `quote`: the provision's words copied "
         "exactly from the current chunk (at least 6 words). Use only the constructs listed here.",
+        "Keep a rule's dates and conditions on the rule as constraints ('until <date>', 'from <date>', "
+        "'provided that ...', 'where ...'): a statement about the same provision repeats them, it never takes "
+        "them over, and a rule never loses a constraint because a statement holds it.",
+        "A provision that grants or keeps a right for a party ('may', 'without prejudice to the right of ... to "
+        "...') is still extracted as a permission for that party, even when a statement also records it.",
     ]
     for key in catalog.constructs:
         spec = CONSTRUCTS[key]
