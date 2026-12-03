@@ -139,3 +139,17 @@ def test_construct_eval_counts_recall_fields_and_landing(tmp_path, monkeypatch):
     assert (a["gold_rows"], a["found"], a["field_ok"]) == (1, 1, 0)           # replacement vs gold M
     assert res["statement_landing"] == {"on a gold row with the matching flag": 2, "on no gold row": 1}
     assert "| validity | 1 | 1 |" in CE.to_markdown(res)
+    # wording check: validity date written in the quote; amendment "amended" is not "replacement"
+    assert res["wording_check"] == {"validity": {"ok": 1, "checked": 1}, "amendment": {"ok": 0, "checked": 1}}
+
+
+def test_wording_check():
+    from eurlex_ontology_generation.nonfit.construct_eval import wording_ok
+    assert wording_ok({"construct": "validity", "kind": "application", "date": "2020-05-01",
+                       "quote": "It shall apply from 1 May 2020."}) is True
+    assert wording_ok({"construct": "validity", "kind": "application", "date": "2020-06-01",
+                       "quote": "It shall apply from 1 May 2020."}) is False
+    assert wording_ok({"construct": "validity", "kind": "entry_into_force", "date": "",
+                       "quote": "This Decision shall apply from 1 May 2020."}) is False
+    assert wording_ok({"construct": "amendment", "kind": "repeal", "quote": "Decision 2003/56/EC is repealed."}) is True
+    assert wording_ok({"construct": "exception", "kind": "defeater", "quote": "x"}) is None

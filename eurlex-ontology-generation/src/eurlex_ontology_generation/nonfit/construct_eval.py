@@ -29,6 +29,31 @@ from .scan import load_run
 
 KIND_IRI = {"entry_into_force": "entryIntoForce", "application": "application", "end_of_validity": "endOfValidity"}
 OP_CODE = {"addition": "J", "replacement": "R", "repeal": "A", "deletion": "DEL", "amendment": "M"}
+# Wording check (acts without a gold graph, e.g. the T14 dev acts): the kind must match the drafting formula
+# in the statement's own quote, and a calendar date must be written in it.
+KIND_WORDS = {
+    "entry_into_force": r"enter(?:s|ed)? into force|entry into force", "application": r"\bappl(?:y|ies|icable|ication)\b",
+    "end_of_validity": r"\bexpire|\buntil\b|\bcease|valid (?:until|for)|no longer", "replacement": r"replaced|substituted",
+    "addition": r"inserted|added", "deletion": r"deleted", "repeal": r"repealed", "amendment": r"amended|amending",
+}
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+          "november", "december"]
+
+
+def wording_ok(stmt: dict) -> bool | None:
+    """True / False when the statement's kind (and date) can be checked against its own quote, else None."""
+    import re
+    q = (stmt.get("quote") or "").lower()
+    rx = KIND_WORDS.get(stmt.get("kind") or "")
+    if rx is None or stmt.get("construct") not in ("validity", "amendment"):
+        return None
+    ok = bool(re.search(rx, q))
+    d = stmt.get("date") or ""
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", d)
+    if ok and m:
+        y, mo, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        ok = (d in q) or (f"{day} {MONTHS[mo - 1]} {y}" in q)
+    return ok
 
 
 def gold_rows(gold_dir: str | Path, acts: set[str]) -> list[dict]:
@@ -132,6 +157,12 @@ def evaluate(run: str, gold_dir: str, graph: str | None = None, detector_log: st
         else:
             cls["on no gold row"] += 1
     out["statement_landing"] = dict(cls)
+    checks = [(s.get("construct"), wording_ok(s)) for s in statements]
+    out["wording_check"] = {c: {"ok": sum(1 for k, v in checks if k == c and v), "checked": sum(1 for k, v in checks if k == c and v is not None)}
+                            for c in ("validity", "amendment")}
+    out["wording_failures"] = [{"chunk_id": s["chunk_id"], "construct": s.get("construct"), "kind": s.get("kind"),
+                                "date": s.get("date"), "quote": s.get("quote", "")[:200]}
+                               for s in statements if wording_ok(s) is False]
     return out
 
 
@@ -142,6 +173,7 @@ def to_markdown(res: dict) -> str:
     for k, v in res["constructs"].items():
         lines.append(f"| {k} | {v['gold_rows']} | {v['found']} | {v['detector_found']} | {v['field_ok']} ({v['field_checked']}) |")
     lines += ["", "Statement landing: " + json.dumps(res["statement_landing"], ensure_ascii=False),
+              "Wording check (kind / date in the statement's own quote): " + json.dumps(res.get("wording_check", {})),
               f"Rules with constraint_logic or parties: {len(res['rule_fields'])}"]
     return "\n".join(lines)
 
