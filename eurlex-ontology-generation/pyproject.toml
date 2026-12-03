@@ -40,6 +40,10 @@ reasoner = [
 agent = [
     "mcp>=1.2",
 ]
+# Claude API backend (llm_backend provider: anthropic)
+claude = [
+    "anthropic>=2.16",
+]
 dev = [
     "pytest-cov>=3,<7",
     "pytest-mock>=1.7.1, <2.0",
