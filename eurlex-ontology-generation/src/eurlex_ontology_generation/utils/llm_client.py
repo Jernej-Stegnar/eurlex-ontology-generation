@@ -201,7 +201,9 @@ def _openai_chat(backend, model, system_prompt, user_prompt, temperature, schema
 # names the tool (see llm_chat_messages). The SDK retries 408/409/429/5xx and network errors.
 _CLAUDE_STOP = {"end_turn": "stop", "max_tokens": "length", "tool_use": "tool_calls",
                 "stop_sequence": "stop"}
-_CLAUDE_SCHEMA_REJECTED: set[str] = set()     # models that refused an output_config.format schema
+# (model, schema hash) pairs whose output_config.format was refused; the ontology schema is, on
+# Sonnet 5.5 (2026-12-03: "too many optional parameters (25) ... limit: 24"), so it goes in the prompt
+_CLAUDE_SCHEMA_REJECTED: set[tuple[str, str]] = set()
 _CLAUDE_CLIENTS: dict[tuple, Any] = {}
 _CLAUDE_WARNED: set[str] = set()
 _CLAUDE_LOCK = threading.Lock()
@@ -313,7 +315,8 @@ def _anthropic_chat(backend, model, system_prompt, user_prompt, temperature, sch
     mode = backend.get("structured_output", "json_schema")
     messages = [{"role": "user", "content": user_prompt}]
     while True:
-        enforce = schema is not None and mode == "json_schema" and model not in _CLAUDE_SCHEMA_REJECTED
+        reject_key = (model, json.dumps(schema, sort_keys=True)) if schema is not None else None
+        enforce = schema is not None and mode == "json_schema" and reject_key not in _CLAUDE_SCHEMA_REJECTED
         system = system_prompt
         if schema is not None and not enforce:
             system += ("\n\nReturn only a JSON object that conforms to this JSON Schema:\n"
@@ -326,7 +329,7 @@ def _anthropic_chat(backend, model, system_prompt, user_prompt, temperature, sch
             break
         except anthropic.BadRequestError as exc:
             if enforce and ("schema" in str(exc).lower() or "output_config" in str(exc).lower()):
-                _CLAUDE_SCHEMA_REJECTED.add(model)
+                _CLAUDE_SCHEMA_REJECTED.add(reject_key)
                 logger.warning("%s rejected the output schema (%s); falling back to the schema in the prompt",
                                model, str(exc)[:300])
                 continue

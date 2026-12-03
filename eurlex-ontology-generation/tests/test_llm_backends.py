@@ -176,8 +176,14 @@ def test_claude_schema_rejected_falls_back_to_prompt(server, monkeypatch):
     assert ["format" in (c["body"].get("output_config") or {}) for c in _Handler.calls] == [True, False]
     assert "JSON Schema" in _Handler.calls[1]["body"]["system"][0]["text"]
     assert "cache_control" not in _Handler.calls[1]["body"]["system"][0]
-    llm_chat(backend, "claude-x", "sys", "user", 0.0, schema_model=Answer)         # remembered per model
+    llm_chat(backend, "claude-x", "sys", "user", 0.0, schema_model=Answer)         # remembered per schema
     assert len(_Handler.calls) == 3 and "format" not in (_Handler.calls[2]["body"].get("output_config") or {})
+
+    class Other(BaseModel):
+        name: str
+    _Handler.reject_output_format = False
+    llm_chat(backend, "claude-x", "sys", "user", 0.0, schema_model=Other)          # another schema is still tried
+    assert "format" in _Handler.calls[3]["body"]["output_config"]
 
 
 def test_claude_retries_rate_limit(server, monkeypatch):
