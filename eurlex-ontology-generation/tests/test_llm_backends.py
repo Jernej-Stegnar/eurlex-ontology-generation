@@ -61,6 +61,8 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/embeddings":
             data = [{"index": i, "embedding": [float(i), 1.0]} for i, _ in enumerate(body["input"])]
             return self._send(200, {"data": list(reversed(data))})
+        if self.path == "/v1/messages/batches":
+            return self._create_batch(body)
         if self.path == "/v1/messages":
             fmt = (body.get("output_config") or {}).get("format")
             if fmt and self.reject_output_format:
@@ -80,6 +82,69 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, _claude_msg(body, [{"type": "text", "text": text}], "end_turn"))
         return self._send(404, {})
 
+    # ---- mock Message Batches endpoint: results are computed at creation, served after `batch_polls` polls
+    batches: dict = {}
+    batch_plan: dict = {}         # user prompt -> list of outcomes to return first ("api_error", "expired", ...)
+    batch_polls = 1
+
+    def _create_batch(self, body):
+        bid = f"msgbatch_{len(self.batches) + 1:03d}"
+        lines = []
+        for req in body["requests"]:
+            params, cid = req["params"], req["custom_id"]
+            prompt = params["messages"][0]["content"]
+            plan = self.batch_plan.get(prompt) or []
+            fmt = (params.get("output_config") or {}).get("format")
+            if plan:
+                kind = plan.pop(0)
+                result = ({"type": "expired"} if kind == "expired" else {"type": "canceled"} if kind == "canceled"
+                          else {"type": "errored", "error": {"type": "error", "error": {
+                              "type": kind, "message": f"mock {kind}"}}})
+            elif fmt and self.reject_output_format:
+                result = {"type": "errored", "error": {"type": "error", "error": {
+                    "type": "invalid_request_error", "message": "output_config.format.schema: too many optional"}}}
+            else:
+                score = 4 if fmt else 5
+                text = json.dumps({"label": prompt, "score": score})
+                msg = _claude_msg(params, [{"type": "text", "text": text if fmt else f"```json\n{text}\n```"}],
+                                  "end_turn")
+                msg["usage"] = {"input_tokens": 7, "output_tokens": 2, "cache_creation_input_tokens": 100,
+                                "cache_read_input_tokens": 50,
+                                "cache_creation": {"ephemeral_1h_input_tokens": 100, "ephemeral_5m_input_tokens": 0}}
+                result = {"type": "succeeded", "message": msg}
+            lines.append({"custom_id": cid, "result": result})
+        self.batches[bid] = {"lines": list(reversed(lines)), "polls": 0}     # results out of request order
+        return self._send(200, self._batch_obj(bid, ended=False))
+
+    def _batch_obj(self, bid, ended):
+        lines = self.batches[bid]["lines"]
+        counts = {k: 0 for k in ("processing", "succeeded", "errored", "canceled", "expired")}
+        for ln in lines:
+            counts[ln["result"]["type"] if ended else "processing"] += 1
+        host = f"http://127.0.0.1:{self.server.server_address[1]}"
+        return {"id": bid, "type": "message_batch", "processing_status": "ended" if ended else "in_progress",
+                "request_counts": counts, "created_at": "2026-12-03T00:00:00Z", "expires_at": "2026-12-04T00:00:00Z",
+                "ended_at": "2026-12-03T00:01:00Z" if ended else None, "archived_at": None,
+                "cancel_initiated_at": None,
+                "results_url": f"{host}/v1/messages/batches/{bid}/results" if ended else None}
+
+    def do_GET(self):
+        self.calls.append({"path": self.path, "method": "GET"})
+        parts = self.path.split("?")[0].strip("/").split("/")
+        if parts[:3] == ["v1", "messages", "batches"] and len(parts) >= 4 and parts[3] in self.batches:
+            bid = parts[3]
+            if len(parts) == 5 and parts[4] == "results":
+                body = "\n".join(json.dumps(ln) for ln in self.batches[bid]["lines"]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-jsonl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.batches[bid]["polls"] += 1
+            return self._send(200, self._batch_obj(bid, ended=self.batches[bid]["polls"] > self.batch_polls))
+        return self._send(404, {})
+
 
 def _claude_msg(body, content, stop_reason):
     return {"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"], "content": content,
@@ -93,11 +158,16 @@ def server(monkeypatch):
     _Handler.calls, _Handler.fail_next, _Handler.reject_json_schema = [], [], False
     _Handler.submit_arguments = '{"rules": []}'
     _Handler.reject_output_format = False
+    _Handler.batches, _Handler.batch_plan, _Handler.batch_polls = {}, {}, 1
     llm_client._FORMAT_DOWNGRADE.clear()
     llm_client._CLAUDE_SCHEMA_REJECTED.clear()
     llm_client._SPENT.clear()
-    monkeypatch.delenv("LLM_USAGE_LOG", raising=False)
-    monkeypatch.delenv("LLM_SPEND_CAP_USD", raising=False)
+    llm_client._BATCH_COLLECTORS.clear()
+    llm_client._SCHEMA_MEMORY_LOADED.clear()
+    for var in ("LLM_USAGE_LOG", "LLM_SPEND_CAP_USD", "CLAUDE_BATCH", "CLAUDE_BATCH_JOURNAL", "CLAUDE_SCHEMA_MEMORY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("CLAUDE_BATCH_WINDOW_S", "0.2")
+    monkeypatch.setenv("CLAUDE_BATCH_POLL_S", "0.02")
     monkeypatch.setattr(llm_client.time, "sleep", lambda s: None)
     httpd = HTTPServer(("127.0.0.1", 0), _Handler)
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -247,6 +317,145 @@ def test_claude_tool_round_trip_and_forced_submit(server, monkeypatch):
     third = _Handler.calls[2]["body"]["messages"]
     assert [m["role"] for m in third] == ["user", "assistant", "user", "system", "assistant", "user", "system"]
     assert third[:4] == sent["messages"]
+
+
+# ------------------------------------------------- Claude Message Batches (CLAUDE_BATCH=1)
+def _posts(path):
+    return [c for c in _Handler.calls if c.get("path") == path and "body" in c]
+
+
+def _batched(backend, prompts, schema_model=Answer):
+    """One pipeline step: the node's calls through run_parallel (4 workers, as in the profile)."""
+    return llm_client.run_parallel(
+        lambda p: llm_chat(backend, "claude-sonnet-5-5", "sys", p, 0.1, schema_model=schema_model), prompts, 4)
+
+
+def test_claude_sync_path_unchanged_without_batch_switch(server, monkeypatch):
+    backend = _claude_backend(server, monkeypatch)
+    for value in (None, "0"):
+        if value is not None:
+            monkeypatch.setenv("CLAUDE_BATCH", value)
+        assert not llm_client.batch_mode()
+        llm_chat(backend, "claude-sonnet-5-5", "sys", "user", 0.1, schema_model=Answer)
+    assert len(_posts("/v1/messages")) == 2 and not _posts("/v1/messages/batches")
+    assert _Handler.calls[0]["body"]["system"][0]["cache_control"] == {"type": "ephemeral"}   # 5-min cache
+
+
+def test_claude_batch_groups_a_step_into_one_batch(server, monkeypatch, tmp_path):
+    from eurlex_ontology_generation.utils.llm_pricing import ledger_cost, row_cost
+
+    ledger = tmp_path / "llm_usage.jsonl"
+    monkeypatch.setenv("LLM_USAGE_LOG", str(ledger))
+    monkeypatch.setenv("CLAUDE_BATCH", "1")
+    backend = _claude_backend(server, monkeypatch)
+    prompts = [f"chunk{i}" for i in range(5)]
+    out = _batched(backend, prompts)
+    assert [Answer.model_validate_json(r.content).label for r in out] == prompts     # matched by custom_id
+    assert not _posts("/v1/messages")
+    (create,) = _posts("/v1/messages/batches")                                       # 5 calls, 1 API batch
+    reqs = create["body"]["requests"]
+    assert len(reqs) == 5 and len({r["custom_id"] for r in reqs}) == 5
+    params = reqs[0]["params"]
+    assert params["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert params["thinking"] == {"type": "between_tools"} and params["output_config"]["effort"] == "medium"
+    assert "stream" not in params and "temperature" not in params
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert len(rows) == 5 and all(r["batch"] and r["cache_write_1h"] == 100 and r["cache_write"] == 0 for r in rows)
+    full = (7 * 2 + 100 * 2 * 2 + 50 * 0.1 + 2 * 10) / 1e6                         # 1-hour write = 2x input
+    assert row_cost(rows[0]) == pytest.approx(full / 2)                              # batch: half price
+    tot = ledger_cost(ledger)
+    assert tot["batch_calls"] == 5 and tot["usd"] == pytest.approx(5 * full / 2)
+    journal = [json.loads(line) for line in (tmp_path / "claude_batches.jsonl").read_text().splitlines()]
+    assert [r["event"] for r in journal].count("consumed") == 5 and journal[-1]["event"] == "ended"
+
+
+def test_claude_batch_resubmits_server_errors_and_expired(server, monkeypatch):
+    monkeypatch.setenv("CLAUDE_BATCH", "1")
+    backend = _claude_backend(server, monkeypatch, max_retries=2)
+    _Handler.batch_plan = {"a": ["api_error"], "b": ["expired"], "c": ["overloaded_error"] * 3}
+    with pytest.raises(llm_client.ClaudeBatchFailed, match="overloaded_error"):
+        _batched(backend, ["a", "b", "c", "d"])
+    creates = _posts("/v1/messages/batches")
+    assert [len(c["body"]["requests"]) for c in creates] == [4, 3, 1]     # a, b, c retried; c twice, then fails
+    _Handler.batch_plan = {"e": ["expired", "expired"]}
+    with pytest.raises(llm_client.ClaudeBatchFailed, match="expired"):    # expired: resubmitted once only
+        _batched(backend, ["e"])
+
+
+def test_claude_batch_invalid_request_is_raised(server, monkeypatch):
+    monkeypatch.setenv("CLAUDE_BATCH", "1")
+    _Handler.batch_plan = {"x": ["invalid_request_error"]}
+    with pytest.raises(llm_client.ClaudeBatchInvalidRequest):
+        llm_chat(_claude_backend(server, monkeypatch), "claude-sonnet-5-5", "s", "x", 0.0, json_mode=True)
+    assert len(_posts("/v1/messages/batches")) == 1                       # not resubmitted
+
+
+def test_claude_batch_schema_refusal_remembered_on_disk(server, monkeypatch, tmp_path):
+    monkeypatch.setenv("LLM_USAGE_LOG", str(tmp_path / "llm_usage.jsonl"))
+    monkeypatch.setenv("CLAUDE_BATCH", "1")
+    _Handler.reject_output_format = True
+    backend = _claude_backend(server, monkeypatch)
+    out = _batched(backend, ["p1", "p2"])
+    assert [Answer.model_validate_json(r.content).score for r in out] == [5, 5]      # schema in the prompt
+    creates = _posts("/v1/messages/batches")
+    assert len(creates) == 2 and all("format" not in (r["params"].get("output_config") or {})
+                                     for r in creates[1]["body"]["requests"])
+    assert "JSON Schema" in creates[1]["body"]["requests"][0]["params"]["system"][0]["text"]
+    memory = json.loads((tmp_path / "claude_schema_rejected.json").read_text())
+    assert memory and memory[0][0] == "claude-sonnet-5-5"
+    # a new process of the same run (fresh in-memory state) skips the refused schema at once
+    llm_client._CLAUDE_SCHEMA_REJECTED.clear()
+    llm_client._SCHEMA_MEMORY_LOADED.clear()
+    _batched(backend, ["p3"])
+    assert len(_posts("/v1/messages/batches")) == 3
+    assert "format" not in (_posts("/v1/messages/batches")[2]["body"]["requests"][0]["params"].get("output_config") or {})
+
+
+def test_claude_batch_journal_resume_collects_instead_of_paying_again(server, monkeypatch, tmp_path):
+    ledger = tmp_path / "llm_usage.jsonl"
+    monkeypatch.setenv("LLM_USAGE_LOG", str(ledger))
+    monkeypatch.setenv("CLAUDE_BATCH", "1")
+    backend = _claude_backend(server, monkeypatch)
+    _batched(backend, ["k1", "k2"])
+    journal = tmp_path / "claude_batches.jsonl"
+    # simulate a process that submitted, then died before collecting: other pid, no "consumed" rows
+    rows = [json.loads(line) for line in journal.read_text().splitlines()]
+    kept = [{**r, "pid": -1} for r in rows if r["event"] == "submitted"]
+    journal.write_text("".join(json.dumps(r) + "\n" for r in kept))
+    ledger.unlink()
+    out = _batched(backend, ["k1", "k2", "k3"])
+    assert [Answer.model_validate_json(r.content).label for r in out] == ["k1", "k2", "k3"]
+    creates = _posts("/v1/messages/batches")
+    assert len(creates) == 2 and [r["params"]["messages"][0]["content"] for r in creates[1]["body"]["requests"]] == ["k3"]
+    events = [json.loads(line)["event"] for line in journal.read_text().splitlines()]
+    assert events.count("claimed") == 2 and events.count("consumed") == 3
+    assert len(ledger.read_text().splitlines()) == 3
+    # a third process finds nothing left to collect: everything was claimed or consumed
+    _batched(backend, ["k1"])
+    assert len(_posts("/v1/messages/batches")) == 3
+
+
+def test_claude_batch_spend_cap_checked_before_submit(server, monkeypatch, tmp_path):
+    ledger = tmp_path / "llm_usage.jsonl"
+    ledger.write_text(json.dumps({"provider": "anthropic", "model": "claude-sonnet-5-5", "output": 100_000}) + "\n")
+    monkeypatch.setenv("LLM_USAGE_LOG", str(ledger))
+    monkeypatch.setenv("LLM_SPEND_CAP_USD", "0.5")
+    monkeypatch.setenv("CLAUDE_BATCH", "1")
+    backend = _claude_backend(server, monkeypatch)
+    llm_client._SPENT[str(ledger)] = 0.0             # a stale in-process total: the submit re-reads the ledger
+    with pytest.raises(llm_client.SpendCapReached):
+        llm_client._BatchCollector(llm_client._claude_client(backend), 2).call(
+            {"model": "claude-sonnet-5-5", "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]})
+    assert not _posts("/v1/messages/batches")
+
+
+def test_claude_batch_agent_stays_synchronous(server, monkeypatch):
+    from eurlex_ontology_generation.utils.llm_client import llm_chat_messages
+
+    monkeypatch.setenv("CLAUDE_BATCH", "1")
+    llm_chat_messages(_claude_backend(server, monkeypatch), "claude-sonnet-5-5",
+                      [{"role": "user", "content": "go"}], tools=TOOLS)
+    assert len(_posts("/v1/messages")) == 1 and not _posts("/v1/messages/batches")
 
 
 def test_claude_missing_key_is_a_clear_error():

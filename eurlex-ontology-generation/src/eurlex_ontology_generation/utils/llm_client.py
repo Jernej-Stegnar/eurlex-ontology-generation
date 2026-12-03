@@ -255,15 +255,17 @@ def _claude_client(backend: dict):
 
 def _claude_request(backend: dict, model: str, system: str, messages: list, max_tokens: int | None,
                     *, tools: list | None = None, tool_choice: dict | None = None,
-                    output_format: dict | None = None, cache_history: bool = False):
+                    output_format: dict | None = None, cache_history: bool = False, batch: bool = False):
     client = _claude_client(backend)
     cache = bool(backend.get("prompt_cache", True))
+    # batches can wait longer than 5 minutes between requests, so the docs advise the 1-hour cache there
+    cache_ctl = {"type": "ephemeral", "ttl": "1h"} if batch else {"type": "ephemeral"}
     kw: dict[str, Any] = {
         "model": model,
         "max_tokens": int(max_tokens or backend.get("default_max_tokens", 16000)),
         "messages": messages,
         # the system prompt is the same for every chunk of a step: one cache breakpoint on it
-        "system": [{"type": "text", "text": system, **({"cache_control": {"type": "ephemeral"}} if cache else {})}],
+        "system": [{"type": "text", "text": system, **({"cache_control": cache_ctl} if cache else {})}],
     }
     if cache and cache_history:
         kw["cache_control"] = {"type": "ephemeral"}      # automatic breakpoint at the end of the history
@@ -279,6 +281,13 @@ def _claude_request(backend: dict, model: str, system: str, messages: list, max_
     if tools:
         kw["tools"] = tools
         kw["tool_choice"] = tool_choice or {"type": "auto"}
+    if batch:
+        # usage is recorded by the collector when the result arrives (priced at the batch rate)
+        msg = _batch_collector(backend, client).call(kw)
+        if msg.stop_reason == "refusal":
+            details = getattr(msg, "stop_details", None)
+            logger.warning("Claude declined a request (category %s)", getattr(details, "category", None))
+        return msg
     if kw["max_tokens"] > 16000:
         # long non-streaming requests can hit the SDK's HTTP timeout guard
         with client.messages.stream(**kw) as stream:
@@ -313,9 +322,12 @@ def _anthropic_chat(backend, model, system_prompt, user_prompt, temperature, sch
     _claude_warn_once("sampling", "Claude backend: temperature and seed are not accepted by the API; "
                                   "ignored (outputs are not seed-pinned)")
     mode = backend.get("structured_output", "json_schema")
+    batch = batch_mode()
+    if batch:
+        _load_schema_memory()
     messages = [{"role": "user", "content": user_prompt}]
     while True:
-        reject_key = (model, json.dumps(schema, sort_keys=True)) if schema is not None else None
+        reject_key = (model, _schema_hash(schema)) if schema is not None else None
         enforce = schema is not None and mode == "json_schema" and reject_key not in _CLAUDE_SCHEMA_REJECTED
         system = system_prompt
         if schema is not None and not enforce:
@@ -325,11 +337,13 @@ def _anthropic_chat(backend, model, system_prompt, user_prompt, temperature, sch
             system += "\n\nReturn only a JSON object, with no text around it."
         fmt = {"type": "json_schema", "schema": claude_schema(schema)} if enforce else None
         try:
-            msg = _claude_request(backend, model, system, messages, max_tokens, output_format=fmt)
+            msg = _claude_request(backend, model, system, messages, max_tokens, output_format=fmt, batch=batch)
             break
-        except anthropic.BadRequestError as exc:
+        except (anthropic.BadRequestError, ClaudeBatchInvalidRequest) as exc:
             if enforce and ("schema" in str(exc).lower() or "output_config" in str(exc).lower()):
                 _CLAUDE_SCHEMA_REJECTED.add(reject_key)
+                if batch:
+                    _save_schema_memory(reject_key)
                 logger.warning("%s rejected the output schema (%s); falling back to the schema in the prompt",
                                model, str(exc)[:300])
                 continue
@@ -452,6 +466,329 @@ def _anthropic_chat_messages(backend, model, messages, tools, tool_choice, max_t
     )
 
 
+# ---------------------------------------------- Claude Message Batches (opt-in)
+# CLAUDE_BATCH=1 sends llm_chat's Claude calls (generate, review, revise) through the Message Batches
+# API at 50% of the price; unset, every call goes the synchronous way above. The agent
+# (llm_chat_messages) always stays synchronous. Design: Claude/results/research/t18-batch-api-2026-12-03.md.
+# Per process, calls are collected while they keep arriving: once none has arrived for
+# CLAUDE_BATCH_WINDOW_S (2 s), the waiting calls go out as one API batch; a waiter thread polls it every
+# CLAUDE_BATCH_POLL_S (30 s) and hands each result back to its caller by custom_id. Errors: a server-side
+# error is resubmitted up to max_retries times, an expired request once; invalid_request is raised as
+# ClaudeBatchInvalidRequest (the schema fallback in _anthropic_chat catches it); canceled fails the call.
+# Next to the usage ledger (or at CLAUDE_BATCH_JOURNAL): claude_batches.jsonl, one line per submitted
+# batch and per result handed back, so a restarted process collects a submitted request's result instead
+# of paying for it again; and claude_schema_rejected.json, so every process of the run knows at once that
+# the model refused a schema (in sync that 400 is instant and free, in batch mode it costs a whole wait).
+_BATCH_COLLECTORS: dict[int, "_BatchCollector"] = {}
+_SCHEMA_MEMORY_LOADED: set[str] = set()
+
+
+class ClaudeBatchInvalidRequest(RuntimeError):
+    """A batched request the API rejected as invalid (the batch counterpart of a sync 400)."""
+
+
+class ClaudeBatchFailed(RuntimeError):
+    """A batched request that did not succeed: canceled, retries used up, or results unavailable."""
+
+
+def batch_mode() -> bool:
+    return os.environ.get("CLAUDE_BATCH", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _schema_hash(schema: dict) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(schema, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _run_side_file(env_name: str, filename: str) -> str | None:
+    """A file of this run: the env var if set, else next to the usage ledger, else none."""
+    if os.environ.get(env_name):
+        return os.environ[env_name]
+    ledger = os.environ.get("LLM_USAGE_LOG")
+    return os.path.join(os.path.dirname(os.path.abspath(ledger)), filename) if ledger else None
+
+
+def _schema_memory_path() -> str | None:
+    return _run_side_file("CLAUDE_SCHEMA_MEMORY", "claude_schema_rejected.json")
+
+
+def _load_schema_memory() -> None:
+    path = _schema_memory_path()
+    if not path or path in _SCHEMA_MEMORY_LOADED or not os.path.exists(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            _CLAUDE_SCHEMA_REJECTED.update(tuple(k) for k in json.load(f))
+        _SCHEMA_MEMORY_LOADED.add(path)
+    except (OSError, ValueError) as exc:
+        logger.warning("could not read %s: %s", path, exc)
+
+
+def _save_schema_memory(key: tuple[str, str]) -> None:
+    path = _schema_memory_path()
+    if not path:
+        return
+    from filelock import FileLock
+    with FileLock(path + ".lock"):
+        known = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                known = json.load(f)
+        if list(key) not in known:
+            known.append(list(key))
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(known, f)
+            os.replace(tmp, path)
+
+
+def _params_hash(params: dict) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(params, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+class _BatchItem:
+    def __init__(self, params: dict):
+        self.params = params
+        self.hash = _params_hash(params)
+        self.tries = 0              # resubmissions after a server-side error
+        self.expired = False        # resubmitted once after expiry
+        self.event = threading.Event()
+        self.result = None
+        self.error: BaseException | None = None
+
+    def done(self, msg) -> None:
+        self.result = msg
+        self.event.set()
+
+    def fail(self, exc: BaseException) -> None:
+        self.error = exc
+        self.event.set()
+
+
+class _BatchCollector:
+    def __init__(self, client, max_retries: int):
+        self.client = client
+        self.max_retries = max_retries
+        self.window_s = float(os.environ.get("CLAUDE_BATCH_WINDOW_S", "2"))
+        self.poll_s = float(os.environ.get("CLAUDE_BATCH_POLL_S", "30"))
+        self.lock = threading.Lock()
+        self.pending: list[_BatchItem] = []
+        self.last_add = 0.0
+        self.dispatcher: threading.Thread | None = None
+
+    # ---- caller side
+    def call(self, params: dict):
+        item = _BatchItem(params)
+        self._enqueue(item)
+        item.event.wait()
+        if item.error is not None:
+            raise item.error
+        return item.result
+
+    def _enqueue(self, item: _BatchItem) -> None:
+        with self.lock:
+            self.pending.append(item)
+            self.last_add = time.monotonic()
+            if self.dispatcher is None:
+                self.dispatcher = threading.Thread(target=self._dispatch, daemon=True)
+                self.dispatcher.start()
+
+    # ---- dispatcher: waits for a quiet window, then submits everything waiting
+    def _dispatch(self) -> None:
+        while True:
+            with self.lock:
+                if not self.pending:
+                    self.dispatcher = None
+                    return
+                quiet = time.monotonic() - self.last_add
+                items = None
+                if quiet >= self.window_s:
+                    items, self.pending = self.pending, []
+            if items is None:
+                threading.Event().wait(self.window_s - quiet)
+                continue
+            try:
+                self._submit(items)
+            except BaseException as exc:        # cap reached, API error on create: fail these calls
+                for it in items:
+                    it.fail(exc)
+
+    def _submit(self, items: list[_BatchItem]) -> None:
+        journal = _BatchJournal.for_run()
+        fresh = items
+        if journal:
+            resumed, fresh = journal.claim(items)
+            for batch_id, mapping in resumed.items():
+                logger.info("Claude batch %s: collecting %d earlier-submitted results", batch_id, len(mapping))
+                self._start_waiter(batch_id, mapping, journal)
+        if not fresh:
+            return
+        mapping = {f"r{i:05d}": it for i, it in enumerate(fresh)}
+        try:
+            check_spend_cap(refresh=True)      # other processes of the run spend too: re-read the ledger
+            batch = self.client.messages.batches.create(
+                requests=[{"custom_id": cid, "params": it.params} for cid, it in mapping.items()])
+        except BaseException as exc:
+            for it in fresh:
+                it.fail(exc)
+            return
+        logger.info("Claude batch %s submitted: %d requests", batch.id, len(mapping))
+        if journal:
+            journal.submitted(batch.id, mapping)
+        self._start_waiter(batch.id, mapping, journal)
+
+    def _start_waiter(self, batch_id: str, mapping: dict, journal) -> None:
+        threading.Thread(target=self._wait, args=(batch_id, mapping, journal), daemon=True).start()
+
+    # ---- waiter: one thread per API batch
+    def _wait(self, batch_id: str, mapping: dict[str, _BatchItem], journal) -> None:
+        t0, failures = time.monotonic(), 0
+        try:
+            while True:
+                try:
+                    batch = self.client.messages.batches.retrieve(batch_id)
+                    failures = 0
+                except Exception as exc:        # the SDK has retried already; keep polling a while
+                    failures += 1
+                    if failures >= 5:
+                        raise
+                    logger.warning("Claude batch %s: poll failed (%s), retrying", batch_id, exc)
+                    batch = None
+                if batch is not None and batch.processing_status == "ended":
+                    break
+                threading.Event().wait(self.poll_s)
+            seen = set()
+            for res in self.client.messages.batches.results(batch_id):
+                item = mapping.get(res.custom_id)
+                if item is None:
+                    continue
+                seen.add(res.custom_id)
+                self._deliver(batch_id, res.custom_id, res.result, item, journal)
+            for cid, item in mapping.items():
+                if cid not in seen:
+                    item.fail(ClaudeBatchFailed(f"batch {batch_id}: no result for {cid}"))
+            elapsed = time.monotonic() - t0
+            counts = batch.request_counts
+            logger.info("Claude batch %s ended after %.0f s: %s", batch_id, elapsed, counts)
+            if journal:
+                journal.ended(batch_id, elapsed, counts)
+        except BaseException as exc:
+            for item in mapping.values():
+                if not item.event.is_set():
+                    item.fail(ClaudeBatchFailed(f"batch {batch_id}: {exc}"))
+
+    def _deliver(self, batch_id: str, cid: str, result, item: _BatchItem, journal) -> None:
+        kind = result.type
+        if kind == "succeeded":
+            msg = result.message
+            _record_usage("anthropic", item.params["model"], msg, batch=True)
+            if journal:
+                journal.consumed(batch_id, cid, kind)
+            item.done(msg)
+            return
+        if journal:
+            journal.consumed(batch_id, cid, kind)
+        if kind == "errored":
+            err = result.error.error
+            if err.type == "invalid_request_error":
+                item.fail(ClaudeBatchInvalidRequest(f"{err.type}: {err.message}"))
+            elif item.tries < self.max_retries:
+                item.tries += 1
+                logger.warning("Claude batch %s/%s: %s (%s); resubmitting (%d/%d)", batch_id, cid, err.type,
+                               err.message[:200], item.tries, self.max_retries)
+                self._enqueue(item)
+            else:
+                item.fail(ClaudeBatchFailed(f"{err.type}: {err.message} (after {item.tries} resubmissions)"))
+        elif kind == "expired" and not item.expired:
+            item.expired = True
+            logger.warning("Claude batch %s/%s expired; resubmitting once", batch_id, cid)
+            self._enqueue(item)
+        else:
+            item.fail(ClaudeBatchFailed(f"batch {batch_id}/{cid}: {kind}"))
+
+
+def _batch_collector(backend: dict, client) -> _BatchCollector:
+    with _CLAUDE_LOCK:
+        key = id(client)
+        if key not in _BATCH_COLLECTORS:
+            _BATCH_COLLECTORS[key] = _BatchCollector(client, int(backend.get("max_retries", 3)))
+        return _BATCH_COLLECTORS[key]
+
+
+class _BatchJournal:
+    """claude_batches.jsonl: submitted batches, results handed back, batch end times (cross-process)."""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    @classmethod
+    def for_run(cls) -> "_BatchJournal | None":
+        path = _run_side_file("CLAUDE_BATCH_JOURNAL", "claude_batches.jsonl")
+        return cls(path) if path else None
+
+    def _lock(self):
+        from filelock import FileLock
+        return FileLock(self.path + ".lock")
+
+    def _append(self, row: dict) -> None:
+        row = {"t": round(time.time(), 3), "pid": os.getpid(), **row}
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+
+    def _rows(self) -> list[dict]:
+        if not os.path.exists(self.path):
+            return []
+        rows = []
+        with open(self.path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    continue                    # a torn line is skipped, not fatal
+        return rows
+
+    def claim(self, items: list[_BatchItem]) -> tuple[dict[str, dict[str, _BatchItem]], list[_BatchItem]]:
+        """Match items to requests that an earlier process submitted and nobody collected.
+
+        Only requests of other, earlier processes are matched (a live process collects its own), and
+        each match is written down as claimed, so two restarted processes never collect the same one."""
+        resumed: dict[str, dict[str, _BatchItem]] = {}
+        fresh: list[_BatchItem] = []
+        with self._lock():
+            rows = self._rows()
+            open_: dict[str, list[tuple[str, str]]] = {}
+            taken = {(r["batch"], r["cid"]) for r in rows if r.get("event") in ("consumed", "claimed")}
+            for r in rows:
+                if r.get("event") == "submitted" and r.get("pid") != os.getpid():
+                    for cid, h in r["requests"].items():
+                        if (r["batch"], cid) not in taken:
+                            open_.setdefault(h, []).append((r["batch"], cid))
+            for it in items:
+                slots = open_.get(it.hash)
+                if slots:
+                    batch_id, cid = slots.pop(0)
+                    resumed.setdefault(batch_id, {})[cid] = it
+                    self._append({"event": "claimed", "batch": batch_id, "cid": cid})
+                else:
+                    fresh.append(it)
+        return resumed, fresh
+
+    def submitted(self, batch_id: str, mapping: dict[str, _BatchItem]) -> None:
+        with self._lock():
+            self._append({"event": "submitted", "batch": batch_id,
+                          "requests": {cid: it.hash for cid, it in mapping.items()}})
+
+    def consumed(self, batch_id: str, cid: str, kind: str) -> None:
+        with self._lock():
+            self._append({"event": "consumed", "batch": batch_id, "cid": cid, "result": kind})
+
+    def ended(self, batch_id: str, elapsed: float, counts) -> None:
+        with self._lock():
+            self._append({"event": "ended", "batch": batch_id, "elapsed_s": round(elapsed, 1),
+                          "counts": counts.model_dump() if hasattr(counts, "model_dump") else str(counts)})
+
+
 # ------------------------------------------------------------- usage ledger
 # With LLM_USAGE_LOG set (run_sample.sh sets it to <run folder>/llm_usage.jsonl), every API call
 # appends one JSON line with its token counts; scripts/llm_spend.py turns the ledger into dollars.
@@ -464,12 +801,13 @@ class SpendCapReached(RuntimeError):
     pass
 
 
-def check_spend_cap() -> None:
+def check_spend_cap(refresh: bool = False) -> None:
+    """refresh: re-read the ledger from disk (parallel processes of a run write to it too)."""
     path, cap = os.environ.get("LLM_USAGE_LOG"), os.environ.get("LLM_SPEND_CAP_USD")
     if not (path and cap):
         return
     with _USAGE_LOCK:
-        if path not in _SPENT:
+        if refresh or path not in _SPENT:
             from .llm_pricing import ledger_cost
             _SPENT[path] = ledger_cost(path)["usd"]
         spent = _SPENT[path]
@@ -477,15 +815,22 @@ def check_spend_cap() -> None:
         raise SpendCapReached(f"LLM spend {spent:.2f} USD reached the cap LLM_SPEND_CAP_USD={cap}")
 
 
-def _record_usage(provider: str, model: str, response: Any) -> None:
+def _record_usage(provider: str, model: str, response: Any, batch: bool = False) -> None:
     path = os.environ.get("LLM_USAGE_LOG")
     if not path:
         return
     if provider == "anthropic":
         u = response.usage
-        row = {"input": u.input_tokens or 0, "cache_write": u.cache_creation_input_tokens or 0,
+        written = u.cache_creation_input_tokens or 0
+        # 1-hour cache writes (batch mode) cost 2x input instead of 1.25x: kept apart when present
+        written_1h = getattr(getattr(u, "cache_creation", None), "ephemeral_1h_input_tokens", 0) or 0
+        row = {"input": u.input_tokens or 0, "cache_write": written - written_1h,
                "cache_read": u.cache_read_input_tokens or 0, "output": u.output_tokens or 0,
                "stop": response.stop_reason, "served_model": response.model}
+        if written_1h:
+            row["cache_write_1h"] = written_1h
+        if batch:
+            row["batch"] = True         # Message Batches: every token at 50% (llm_pricing.row_cost)
     else:
         u = response.get("usage") or {}
         hit = u.get("prompt_cache_hit_tokens")
@@ -740,6 +1085,10 @@ def run_parallel(
 ) -> list:
 
     items = list(items)
+    if batch_mode():
+        # in Claude batch mode a call only queues its request: all of a step's calls must be waiting
+        # at once to go out as one API batch (with 4 workers a 5-chunk step would wait twice)
+        max_workers = max(max_workers, len(items))
 
     # Fallback to sequential execution for single worker or single item
     if max_workers <= 1 or len(items) <= 1:

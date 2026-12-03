@@ -13,6 +13,7 @@ if len(sys.argv) < 2:
     raise SystemExit(__doc__)
 t = ledger_cost(sys.argv[1])
 print(f"{t['usd']:.4f}")
-print(f"calls={t['calls']} input={t['input']} cache_write={t['cache_write']} cache_read={t['cache_read']} "
-      f"output={t['output']} refusals={t['refusals']} models={t['models']}", file=sys.stderr)
+print(f"calls={t['calls']} batch_calls={t['batch_calls']} input={t['input']} cache_write={t['cache_write']} "
+      f"cache_write_1h={t['cache_write_1h']} cache_read={t['cache_read']} output={t['output']} "
+      f"refusals={t['refusals']} models={t['models']}", file=sys.stderr)
 sys.exit(2 if len(sys.argv) > 2 and t["usd"] >= float(sys.argv[2]) else 0)

@@ -30,15 +30,24 @@ def price(model: str) -> dict[str, float]:
     return PRICES.get(model, _FALLBACK)
 
 
+# Message Batches API: "50% discount on both input and output tokens", cache prices included (they stack);
+# 1-hour cache writes cost 2x the input price (5-minute writes 1.25x). Source: platform.claude.com/docs/en/
+# build-with-claude/batch-processing and .../prompt-caching, read 2026-12-03.
+BATCH_FACTOR = 0.5
+CACHE_1H_FACTOR = 2.0
+
+
 def row_cost(row: dict) -> float:
     p = price(row.get("model", ""))
-    return sum(row.get(k, 0) * p[k] for k in ("input", "cache_write", "cache_read", "output")) / 1e6
+    usd = sum(row.get(k, 0) * p[k] for k in ("input", "cache_write", "cache_read", "output"))
+    usd += row.get("cache_write_1h", 0) * p["input"] * CACHE_1H_FACTOR
+    return usd / 1e6 * (BATCH_FACTOR if row.get("batch") else 1.0)
 
 
 def ledger_cost(path: str | Path) -> dict:
     """Totals of a usage ledger: calls, tokens per kind, USD, and models seen."""
-    tot = {"calls": 0, "input": 0, "cache_write": 0, "cache_read": 0, "output": 0, "usd": 0.0,
-           "models": {}, "refusals": 0}
+    tot = {"calls": 0, "input": 0, "cache_write": 0, "cache_write_1h": 0, "cache_read": 0, "output": 0,
+           "usd": 0.0, "models": {}, "refusals": 0, "batch_calls": 0}
     path = Path(path)
     if not path.exists():
         return tot
@@ -47,7 +56,8 @@ def ledger_cost(path: str | Path) -> dict:
             continue
         row = json.loads(line)
         tot["calls"] += 1
-        for k in ("input", "cache_write", "cache_read", "output"):
+        tot["batch_calls"] += bool(row.get("batch"))
+        for k in ("input", "cache_write", "cache_write_1h", "cache_read", "output"):
             tot[k] += row.get(k, 0)
         tot["usd"] += row_cost(row)
         m = row.get("model", "?")
