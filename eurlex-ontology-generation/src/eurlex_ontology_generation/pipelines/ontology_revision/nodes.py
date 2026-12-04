@@ -12,6 +12,7 @@ from ...utils.ontology_schema import build_ontology_model
 from ...utils.persist import append_dedup_csv, persist_removed_items
 from ...utils.provenance import attach_provenance, strip_provenance
 from ...utils.repair import build_repairer
+from ...utils.rule_filters import filter_rules
 from ...utils.rule_repair import repair_rules
 from ...utils.vocabulary import load_vocabulary, render_prompt
 from ..ontology_review.ontology_checks import revision_brief
@@ -135,6 +136,7 @@ def revise_ontologies(
     repair: dict | None = None,
     missing_items: dict | None = None,
     seed: int | None = None,
+    drop_recitals: bool = False,
 ) -> pd.DataFrame:
     """Revise the chunks of one batch whose review requires it. After the LLM rewrites
     the ontology, every item of the review's to_add list gets an outcome, one small
@@ -147,12 +149,17 @@ def revise_ontologies(
 
     def _normalize(ontology: dict, text: str | None = None,
                    original: dict | None = None) -> tuple[dict, list]:
-        if not normalize_after_revision:
-            return ontology, []
-        return normalize_chunk_ontology(
-            ontology, load_vocabulary(vocabulary_path), source_text=text, original=original,
-            repairer=repairer,
-        )
+        changes: list = []
+        if normalize_after_revision:
+            ontology, changes = normalize_chunk_ontology(
+                ontology, load_vocabulary(vocabulary_path), source_text=text, original=original,
+                repairer=repairer,
+            )
+        # A revision can re-add recital rules (e.g. on a reviewer's suggestion): drop them again.
+        # After the normalisation, which first sets `provision` from the chunk's section header;
+        # utils/rule_filters.py records every dropped rule as a change event.
+        ontology, dropped_events, _, _ = filter_rules(ontology, drop_recitals, clean_objects=False)
+        return ontology, list(changes) + dropped_events
 
     ontology_reviews = load_ontology_reviews(
         batch_id=batch_id,

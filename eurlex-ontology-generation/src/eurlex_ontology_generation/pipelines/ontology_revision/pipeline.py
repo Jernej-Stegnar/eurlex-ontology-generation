@@ -32,6 +32,7 @@ def create_pipeline(**kwargs) -> Pipeline:
                 "params:ontology_revision.repair",
                 "params:ontology_revision.missing_items",
                 "params:ontology_revision.seed",
+                "params:ontology_revision.drop_recital_rules",
             ],
             outputs="ontology_revised",
             name="revise_ontologies_node",
