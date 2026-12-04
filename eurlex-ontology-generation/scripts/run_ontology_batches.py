@@ -1,5 +1,6 @@
 from pathlib import Path
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -101,6 +102,40 @@ def check_generation_output(batch_id: int) -> list[str]:
                          "output_tokens": _value(r, "output_tokens")})
     log_chunk_issues(rows)
     return [r["chunk_id"] for r in rows]
+
+
+# The generation node never writes an `{"error"` ontology: a chunk whose attempts all
+# failed gets an empty ontology and a `generation_failed` event, and a failed rules-only
+# pass a `rules_pass_failed` event (change_log). check_generation_output above sees such a
+# chunk only when its last answer was cut off; timeouts, server errors and invalid JSON
+# that was not cut off are logged here. A `generation_failed` of a chunk it logs (same
+# test as there) is not logged twice.
+GENERATION_FAILURE_CODES = ("generation_failed", "rules_pass_failed")
+
+
+def check_generation_failures(batch_id: int) -> list[str]:
+    rows = []
+    for _, r in _batch_rows("data/04_feature/ontology_candidates", batch_id).iterrows():
+        logged_above = (_value(r, "done_reason") == "length"
+                        or str(_value(r, "ontology")).lstrip().startswith('{"error"'))
+        codes = [c for c in GENERATION_FAILURE_CODES if not (logged_above and c == "generation_failed")]
+        try:
+            events = json.loads(_value(r, "change_log") or "[]")
+        except (TypeError, ValueError):
+            continue
+        for event in events if isinstance(events, list) else []:
+            if isinstance(event, dict) and event.get("code") in codes:
+                rows.append({"batch_id": batch_id, "round": 0, "step": "generation",
+                             "chunk_id": r["chunk_id"], "CELEX": r["CELEX"],
+                             "status": event["code"], "done_reason": _value(r, "done_reason"),
+                             "output_tokens": _value(r, "output_tokens"),
+                             "detail": str(event.get("detail", ""))[:300]})
+    log_chunk_issues(rows)
+    failed = [r["chunk_id"] for r in rows]
+    if failed:
+        print(f"[batch {batch_id}] generation: failed calls (see logs/chunk_issues.csv) for "  # noqa: T201
+              f"{', '.join(dict.fromkeys(failed))}", flush=True)
+    return failed
 
 
 # Load the persistent batch manifest
@@ -437,6 +472,7 @@ def run_batch(
         bad = check_generation_output(batch_id)
         if bad:
             print(f"[batch {batch_id}] generation: cut-off or invalid output for {', '.join(bad)}", flush=True)
+        check_generation_failures(batch_id)
 
         # Step 2: Review the generator's candidates (round 0).
         if run_pipeline("ontology_review", "ontology_review", batch_id,
@@ -450,6 +486,7 @@ def run_batch(
         purge_revision_rounds(batch_id, from_round)
         print(f"[batch {batch_id}] resuming at revision round {from_round}", flush=True)
         check_generation_output(batch_id)   # log the kept candidates' issues in this run too
+        check_generation_failures(batch_id)
 
     # The review pipeline may exit successfully even if the LLM judge
     # returned an error for one or more chunks.
