@@ -321,6 +321,7 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                                  after={k: t.get(k) for k in ("type", "is_a", "kind")}))
 
     hierarchy = class_hierarchy(entities, typed, changes, log)
+    events.extend(hierarchy_drop_events(_dicts(merged.get("classes")), resolve, log))
 
     # ---------------------------------------------------- 6: rules
     rules: dict[str, dict[tuple, dict]] = {k: {} for k in RULE_KINDS}
@@ -613,6 +614,31 @@ def class_hierarchy(entities: dict[str, dict], typed: dict[str, dict],
             out[name] = keep
             changes["hierarchy_link"] += len(keep)
     return out
+
+
+def hierarchy_drop_events(classes: list[dict], resolve, log: dict[str, list]) -> list[dict]:
+    """One `hierarchy_link_dropped` event per `broader` link the refinement drops (detail: the
+    reason). class_hierarchy counts and lists its drops (`hierarchy_dropped_<reason>`, "a -> b");
+    a link to a name resolved to nothing (leakage, composite split) reaches it as None, so it is
+    read here from the merged classes, with its original name."""
+    events: list[dict] = []
+    seen: set[tuple] = set()
+
+    def add(reason: str, name: str, broader: str) -> None:
+        if (reason, name, broader) not in seen:
+            seen.add((reason, name, broader))
+            events.append(change("hierarchy_link_dropped", reason, target=class_target(name), before=broader))
+
+    for cls in classes:
+        name = resolve(cls.get("name"))
+        for b in (cls.get("broader") or []) if name else []:
+            if resolve(b) is None:
+                add("removed", name, str(b))
+    for key in sorted(k for k in log if k.startswith("hierarchy_dropped_")):
+        for link in log[key]:
+            name, _, broader = link.partition(" -> ")
+            add(key.removeprefix("hierarchy_dropped_"), name, broader)
+    return events
 
 
 def check_consistency(onto: dict) -> dict:

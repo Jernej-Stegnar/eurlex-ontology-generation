@@ -305,6 +305,9 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
                 rb = resolve(b)
                 if rb:
                     broader_of[name].add(rb)
+                else:   # the broader name maps to no class (dropped, composite): no silent loss
+                    row_events.append(change("broader_dropped", "unresolved", actor="merger",
+                                             target=class_target(name), before=b))
             if cls.get("iri"):
                 class_iri.setdefault(name, cls["iri"])
             class_approved[name] += _approved_support(cls, row_approved, chunks)
@@ -519,6 +522,10 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
             entry["broader"] = broader
         if len(broader_of.get(name, ())) > len(broader):
             dropped["broader_self_or_undefined"] += len(broader_of[name]) - len(broader)
+        for b in sorted(broader_of.get(name, set()) - set(broader)):   # one event per dropped link
+            events.append(stamp([change("broader_dropped", "self" if b == name else "undefined",
+                                        actor="merger", target=class_target(name), before=b)],
+                                stage="merge")[0])
         final_classes.append(entry)
 
     # a name that is used as party/asset in the rights model but typed Legal_extension stays as is:
