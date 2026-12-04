@@ -74,6 +74,12 @@ Always name the pipeline: a bare `kedro run` runs every pipeline, including all 
    check accepting the submission, not an independent review, so the review layers do not mean
    the same as in a pipeline run. Setup, API env and commands:
    `RUNNING_DEEPSEEK_AND_AGENT.md`.
+
+   **API env for pipeline runs**: create it with `scripts/make_api_env_with_repair.py` (same
+   flags as `make_api_env.py`, which it runs unchanged; `--repair-model` optional). It also puts
+   the repair check (`repair` in `conf/base/globals.yml`) on the API model. With
+   `make_api_env.py` alone that check stays on local Ollama, and without Ollama the values it
+   would have repaired are removed.
 3. **Merge → refinement → export**:
    ```
    uv run python scripts/run_ontology_merge.py                     # partitions not merged yet + global merge
@@ -174,7 +180,7 @@ them by path: a `-k "not test_run"` filter also deselects tests whose name conta
 | `src/eurlex_ontology_generation/utils/` | shared code: chunking, LLM client, provenance, change log, repair, merge, linking, export |
 | `src/eurlex_ontology_generation/resources/` | controlled vocabulary, gazetteer, SHACL shapes |
 | `src/eurlex_ontology_generation/agent/` | curation agent (MCP server) and extraction agent (`extraction/`) |
-| `scripts/` | orchestration, reports, evaluation, curation, linking, API envs (`make_api_env.py`), sample runs (`run_sample.sh`) |
+| `scripts/` | orchestration, reports, evaluation, curation, linking, API envs (`make_api_env.py`, `make_api_env_with_repair.py`), sample runs (`run_sample.sh`) |
 | `evaluation/` | gold rules, frozen scorer, paired comparison |
 | `agent_skills/`, `agent_skills_lib002/` | skills of the extraction agent (default library; frozen library of its scored run) |
 | `data/` | numbered Kedro data layers (mostly git-ignored) |
