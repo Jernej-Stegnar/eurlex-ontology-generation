@@ -40,8 +40,9 @@ def test_generation_node_applies_flag(monkeypatch):
     monkeypatch.setattr(gen, "render_prompt", lambda tpl, *a, **k: tpl)
     chunks = pd.DataFrame([{"chunk_id": "c1", "CELEX": "X", "chunk_text": "t"}])
     args = (chunks, 0, "m", 0.0, "sys", "user {text}", True, {"provider": "ollama", "max_workers": 1})
-    on = gen.generate_partial_ontologies(*args, drop_recitals=True).iloc[0]
-    off = gen.generate_partial_ontologies(*args, drop_recitals=False).iloc[0]
+    # cleanup off: the grounding cleanup would drop these rules (verbs not in the text "t")
+    on = gen.generate_partial_ontologies(*args, drop_recitals=True, cleanup_candidates=False).iloc[0]
+    off = gen.generate_partial_ontologies(*args, drop_recitals=False, cleanup_candidates=False).iloc[0]
     assert on.recital_rules_dropped == 2 and len(json.loads(on.ontology)["rights_model"]["duties"]) == 1
     assert off.recital_rules_dropped == 0 and len(json.loads(off.ontology)["rights_model"]["duties"]) == 2
 
