@@ -181,8 +181,9 @@ def test_live_replay_keeps_catalog_and_gate_merges_rank_top2():
         assert cat.version == snap["version"] == "d3e9c274b853" and cat.constructs == snap["constructs"]
     b = load_bundle(LIVE)
     st = b.states()
-    suggested = [c for c in b.cards if c.gate.get("merge_suggestion")]
-    assert len(suggested) >= 4
+    suggested = [c for c in b.cards if c.gate.get("merge_suggestion")       # the gate's own, not the rework's
+                 and c.gate.get("rework", {}).get("action") != "merge"]
+    assert suggested                     # 4 at plan time; 2 of them were reworked into merges on 2026-12-07
     for c in suggested:
         ids = [r["card_id"] for r in merge_candidates(b, st, c.card_id)]
         assert ids.index(c.gate["merge_suggestion"]) < 2, c.card_id
