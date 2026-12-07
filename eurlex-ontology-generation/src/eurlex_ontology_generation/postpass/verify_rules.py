@@ -14,7 +14,7 @@ exception or qualifier of the target that the chunk attaches to the rule and the
 rules found complete).
 
 Report-only by default; ``apply`` drops ``unsupported`` rules (optionally also ``absent``). The chunk is the
-window: rules carry no quote yet (3.1a adds one), and a chunk fits comfortably in one call.
+window (a rule's `evidence` sentence is not relied on), and a chunk fits comfortably in one call.
 """
 from __future__ import annotations
 

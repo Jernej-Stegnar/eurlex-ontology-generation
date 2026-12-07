@@ -10,7 +10,6 @@ ontology_revision:
   temperature: 0.0
   seed: 42           # Fixed sampling seed, so reruns with the same settings are comparable
   drop_recital_rules: true  # Drop rules tagged provision "recital" after every revision (T4 fix 3)
-  rule_quote: false         # T19 3.1a: keep rule quotes in the revision schema; set together with ontology_generation's
   json_mode: true
 
   # Execution backend and parallelism settings for LLM inference

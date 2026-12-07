@@ -15,7 +15,6 @@ ontology_generation:
   temperature: 0.1        # Controls randomness: lower values (close to 0) make output deterministic
   seed: 42                # Fixed sampling seed, so reruns with the same settings are comparable
   drop_recital_rules: true  # Drop rules the model tags provision "recital" (recitals do not bind; T4 fix 3)
-  rule_quote: false         # T19 3.1a: every rule carries `quote` (>= 6 words verbatim from the chunk); off until measured
   num_ctx: 8192           # Ollama context window; set explicitly so it does not depend on the server default
   ontology_domain: ODRL   # Domain of the ontology
   json_mode: true

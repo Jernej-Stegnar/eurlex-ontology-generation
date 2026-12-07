@@ -44,9 +44,6 @@ ontology_agent:
   # to the system prompt; the catalog version goes into each candidate row (`eo_catalog`). null = the A2 schema.
   # Refresh the snapshot after a review: python -m eurlex_ontology_generation.nonfit.catalog <dashboard folder>
   eo_catalog_dir: eo_catalog.json
-  # T19 3.1a: every rule carries `quote` (>= 6 words verbatim from the chunk); the checker warns when it is
-  # not in the chunk. Off until measured on a paid run.
-  rule_quote: false
   # Re-extract only these chunk ids of each batch (list); empty = every chunk of the batch.
   only_chunks: []
 
