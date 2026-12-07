@@ -28,6 +28,16 @@ class Bundle:
     cards: list[Card]
     cases: dict[str, Case]
     rules: dict[str, dict] = field(default_factory=dict)
+    triage: dict[str, dict] = field(default_factory=dict)    # card_id -> agent verdict (triage.jsonl, T21)
+    impact: dict | None = None                               # impact.json (T21 rung 1)
+
+    def agent(self, card: Card) -> dict:
+        """The agent's verdict on the card as it is now ({} when none, or the card or its cases changed since)."""
+        d = self.triage.get(card.card_id)
+        if not d:
+            return {}
+        from .triage import card_key
+        return d["verdict"] if d.get("key") == card_key(card, card.case_ids) else {}
 
     @property
     def decisions_path(self) -> Path:
@@ -51,8 +61,18 @@ def load_bundle(folder: str | Path) -> Bundle:
     folder = Path(folder)
     rules_path = folder / "rules.json"
     rules = json.loads(rules_path.read_text(encoding="utf-8")) if rules_path.exists() else {}
+    triage: dict[str, dict] = {}
+    tp = folder / "triage.jsonl"
+    if tp.exists():
+        for line in tp.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                d = json.loads(line)
+                if d.get("verdict") and not d.get("error"):
+                    triage[d["card_id"]] = d                   # the last good verdict per card wins
+    ip = folder / "impact.json"
     return Bundle(folder=folder, cards=read_cards(folder / "cards.json"),
-                  cases={c.case_id: c for c in read_cases(folder / "cases.jsonl")}, rules=rules)
+                  cases={c.case_id: c for c in read_cases(folder / "cases.jsonl")}, rules=rules, triage=triage,
+                  impact=json.loads(ip.read_text(encoding="utf-8")) if ip.exists() else None)
 
 
 MAPPING_LABEL = {"reuse": "uses existing terms", "align": "aligns to a standard term", "new": "new term"}
@@ -180,10 +200,41 @@ def _case_verdict(cid: str, state: CardState | None) -> tuple[str | None, str, s
     return None, "", ""
 
 
+# ------------------------------------------------------------------ the agent's pre-judgement (T21 / T25)
+TIER_LABEL = {"unsure": "The agent is unsure: your judgement", "sure_misfit": "The agent is sure these do NOT fit",
+              "sure_fit": "The agent is sure these fit", "": "Not pre-judged by the agent"}
+
+
+def case_tier(v: dict | None) -> str:
+    """sure_fit / sure_misfit when the agent said "high", unsure otherwise, "" without a verdict."""
+    if not v:
+        return ""
+    if v.get("sure") != "high":
+        return "unsure"
+    return "sure_fit" if v.get("fits") else "sure_misfit"
+
+
+def agent_cases(agent: dict | None) -> dict[str, dict]:
+    return {c["case_id"]: c for c in (agent or {}).get("cases", [])}
+
+
+def card_tier(card: Card, agent: dict | None) -> str:
+    """needs_you unless the agent is sure about the card and about every one of its cases."""
+    if not agent:
+        return "needs_you"
+    tiers = [case_tier(agent_cases(agent).get(cid)) for cid in card.case_ids]
+    if agent.get("sure") != "high" or any(t in ("unsure", "") for t in tiers):
+        return "needs_you"
+    if not agent.get("approve"):
+        return "agent_reject"
+    return "agent_approve" if card.gate.get("passed") else "needs_you"
+
+
 def case_rows(bundle: Bundle, card: Card, state: CardState | None = None,
-              merged: list[tuple[str, str]] | None = None) -> list[dict]:
+              merged: list[tuple[str, str]] | None = None, agent: dict | None = None) -> list[dict]:
     """One row per case of the card (own cases, then cases merged in from other cards), for the case cards."""
     out = []
+    by_case = agent_cases(agent)
     pairs = [(cid, "") for cid in card.case_ids] + list(merged or [])
     for cid, src_id in pairs:
         src = bundle.card(src_id) if src_id else card
@@ -210,18 +261,29 @@ def case_rows(bundle: Bundle, card: Card, state: CardState | None = None,
             "gold_lines": [gold_line(g) for g in row["gold"]],
             "examples": [e for e in src.examples if e.get("case_id") == cid],
             "header": f"{VERDICT_ICON[verdict]} {row['act']} {row['article']} — {snippet}".replace("  ", " "),
+            "agent": by_case.get(cid, {}), "tier": case_tier(by_case.get(cid)),
         })
         out.append(row)
     return out
 
 
-def decision_summary(card: Card, state: CardState, merged: list[tuple[str, str]] | None = None) -> dict:
+def decision_summary(card: Card, state: CardState, merged: list[tuple[str, str]] | None = None,
+                     agent: dict | None = None, trusted: set[str] | frozenset = frozenset()) -> dict:
     """What the card's Approve button writes, from the per-case verdicts (T21 plan §2.2).
 
     Own cases: rejected ones go to ``cases_out`` (approve_partial), unreviewed ones count as accepted, as before.
-    Merged-in cases are not in the approve line; they count only with an accept on this card.
+    A case without a verdict of the reviewer that the agent is sure does not fit counts as rejected only when
+    the tier "sure_misfit" has earned trust (``trusted``, from ``trusted_tiers``); the reviewer overrides it with
+    one click. Merged-in cases are not in the approve line; they count only with an accept on this card.
     ``stale``: the card is approved but its approval excludes other cases than are now rejected."""
-    own_v = {cid: _case_verdict(cid, state)[0] for cid in card.case_ids}
+    by_case = agent_cases(agent)
+    own_v, agent_out = {}, []
+    for cid in card.case_ids:
+        v = _case_verdict(cid, state)[0]
+        if v is None and "sure_misfit" in trusted and case_tier(by_case.get(cid)) == "sure_misfit":
+            v = "reject"
+            agent_out.append(cid)
+        own_v[cid] = v
     rejected = sorted(c for c, v in own_v.items() if v == "reject")
     accepted = [c for c, v in own_v.items() if v == "accept"]
     unreviewed = [c for c, v in own_v.items() if v is None]
@@ -232,12 +294,17 @@ def decision_summary(card: Card, state: CardState, merged: list[tuple[str, str]]
     possible = len(rejected) < len(card.case_ids)
     action = "approve_partial" if rejected else "approve"
     label = "Approve" if not rejected else f"Approve without the {len(rejected)} rejected case(s)"
+    if agent_out:
+        label += f" ({len(agent_out)} rejected by the agent)"
     if unreviewed:
         label += f" ({len(unreviewed)} unreviewed count as accepted)"
     stale = state.status == "approved" and sorted(state.cases_out) != rejected
+    stale_by_agent = stale and sorted(state.cases_out) == sorted(set(rejected) - set(agent_out))
     return {"accepted": len(accepted), "rejected": len(rejected), "unreviewed": len(unreviewed),
+            "agent_rejected": len(agent_out),
             "merged_accepted": len(m_acc), "merged_rejected": len(m_rej), "merged_open": len(m_open),
-            "action": action, "cases_out": rejected, "possible": possible, "label": label, "stale": stale}
+            "action": action, "cases_out": rejected, "possible": possible, "label": label, "stale": stale,
+            "stale_by_agent": stale_by_agent}
 
 
 # ------------------------------------------------------------------ in-place edits and merging (T21 plan §2.3, §2.4)
@@ -318,3 +385,110 @@ def counts(bundle: Bundle) -> dict:
     for s in states.values():
         out[s.status] = out.get(s.status, 0) + 1
     return out
+
+
+# ------------------------------------------------------------------ measuring the review and the agent (T21 rung 1)
+def human_labels(bundle: Bundle, states: dict[str, CardState] | None = None) -> list[dict]:
+    """The reviewer's own verdicts per case, strongest source first:
+    - ``click``: a `case` line clicked on that case alone;
+    - ``excluded``: a case left out by an approve_partial;
+    - ``approved card``: a case of an approved card with neither (an implicit accept: weaker evidence).
+    Cases decided by one click on an agent-sure group are not labels (they would only repeat the agent)."""
+    states = states or bundle.states()
+    out = []
+    for c in bundle.cards:
+        s = states.get(c.card_id)
+        if s is None:
+            continue
+        for cid in c.case_ids:
+            v = s.case_verdicts.get(cid)
+            if v and v.get("via", "click") == "click":
+                out.append({"card_id": c.card_id, "case_id": cid, "label": v["verdict"], "source": "click",
+                            "reason_code": v.get("reason_code", "")})
+            elif v:
+                continue
+            elif cid in s.cases_out:
+                out.append({"card_id": c.card_id, "case_id": cid, "label": "reject", "source": "excluded",
+                            "reason_code": ""})
+            elif s.status == "approved":
+                out.append({"card_id": c.card_id, "case_id": cid, "label": "accept", "source": "approved card",
+                            "reason_code": ""})
+    return out
+
+
+def agreement(bundle: Bundle, states: dict[str, CardState] | None = None) -> dict:
+    """The agent's verdicts against the reviewer's labels: counts per agent tier, and per card decision.
+
+    This is the outside judge of the tiers: a "sure" tier earns trust only by agreeing with the reviewer."""
+    states = states or bundle.states()
+    by_card = {c.card_id: c for c in bundle.cards}
+    cells: dict[tuple[str, str], int] = {}
+    sources: dict[str, dict[str, int]] = {}
+    for lab in human_labels(bundle, states):
+        v = agent_cases(bundle.agent(by_card[lab["card_id"]])).get(lab["case_id"])
+        if not v:
+            continue
+        tier = case_tier(v)
+        agent_says = "accept" if v.get("fits") else "reject"
+        cells[(tier, "agree" if agent_says == lab["label"] else "disagree")] = \
+            cells.get((tier, "agree" if agent_says == lab["label"] else "disagree"), 0) + 1
+        src = sources.setdefault(lab["source"], {"agree": 0, "disagree": 0})
+        src["agree" if agent_says == lab["label"] else "disagree"] += 1
+    cards = {"agree": 0, "disagree": 0, "pairs": []}
+    for c in bundle.cards:
+        s, a = states.get(c.card_id), bundle.agent(c)
+        if not a or s is None or s.status not in ("approved", "rejected"):
+            continue
+        same = (s.status == "approved") == bool(a.get("approve"))
+        cards["agree" if same else "disagree"] += 1
+        cards["pairs"].append((c.card_id, s.status, "approve" if a.get("approve") else "reject", a.get("sure")))
+    tiers = {t: {"agree": cells.get((t, "agree"), 0), "disagree": cells.get((t, "disagree"), 0)}
+             for t in ("sure_fit", "sure_misfit", "unsure")}
+    return {"tiers": tiers, "by_source": sources, "cards": cards}
+
+
+TRUST_MIN_LABELS = 10       # a tier is trusted with at least this many of the reviewer's verdicts ...
+TRUST_MIN_RATE = 0.90       # ... of which the agent agreed with at least this share [both thresholds a guess]
+
+
+def trusted_tiers(agr: dict, min_n: int = TRUST_MIN_LABELS, min_rate: float = TRUST_MIN_RATE) -> set[str]:
+    """Tiers whose agent verdicts the reviewer has confirmed often enough to be collapsed (sure_fit) or
+    applied by default (sure_misfit). "cards" is trusted on the same rule for card-level approve / reject."""
+    out = set()
+    for t, v in list(agr["tiers"].items()) + [("cards", agr["cards"])]:
+        n = v["agree"] + v["disagree"]
+        if t != "unsure" and n >= min_n and v["agree"] / n >= min_rate:
+            out.add(t)
+    return out
+
+
+def rejections(bundle: Bundle, states: dict[str, CardState] | None = None) -> dict:
+    """Rejected cases counted by reason, by detector and by category: where the flagging goes wrong."""
+    by_card = {c.card_id: c for c in bundle.cards}
+    out = {"reason": {}, "detector": {}, "category": {}, "detector_precision": {}}
+    seen: dict[str, dict[str, int]] = {}
+    for lab in human_labels(bundle, states):
+        case = bundle.cases.get(lab["case_id"])
+        dets = case.detectors if case else ["gold row"]
+        for d in dets:
+            seen.setdefault(d, {"accept": 0, "reject": 0})[lab["label"]] += 1
+        if lab["label"] != "reject":
+            continue
+        code = lab["reason_code"] or "unstated"
+        out["reason"][code] = out["reason"].get(code, 0) + 1
+        for d in dets:
+            out["detector"][d] = out["detector"].get(d, 0) + 1
+        cat = by_card[lab["card_id"]].category
+        out["category"][cat] = out["category"].get(cat, 0) + 1
+    out["detector_precision"] = {d: {**v, "precision": round(v["accept"] / (v["accept"] + v["reject"]), 2)}
+                                 for d, v in sorted(seen.items())}
+    return out
+
+
+def review_speed(decisions: list[dict], max_gap_s: int = 600) -> dict:
+    """Median seconds between consecutive decision lines of one sitting (gaps over ``max_gap_s`` = a break)."""
+    import datetime as dt
+    import statistics
+    ts = sorted(dt.datetime.fromisoformat(d["at"]) for d in decisions)
+    gaps = [(b - a).total_seconds() for a, b in zip(ts, ts[1:]) if 0 < (b - a).total_seconds() <= max_gap_s]
+    return {"lines": len(decisions), "median_s": statistics.median(gaps) if gaps else None, "gaps": len(gaps)}

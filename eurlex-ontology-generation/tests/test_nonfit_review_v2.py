@@ -258,3 +258,122 @@ def test_app_edit_in_place_and_merge_screen(tmp_path):
     assert read(folder / "decisions.jsonl")[-1]["action"] == "merge"
     b = load_bundle(folder)
     assert b.merged()["S-validity"] == [("k3", "C-validity-02")]
+
+
+# ------------------------------------------------------------------ rung 1: quote in its article, reasons, impact
+def test_article_context_finds_quotes_also_across_the_heading(tmp_path):
+    from eurlex_ontology_generation.nonfit.context import article_context
+    (tmp_path / f"{ACT}.txt").write_text(
+        "Whereas:\n(1) Recital text.\nHAS ADOPTED THIS REGULATION:\nArticle 1\nOperators shall register their vessels "
+        "by 31 December 2020.\nArticle 2\nThis Regulation shall enter into force on the twentieth day.\n", encoding="utf-8")
+    c = article_context(tmp_path, ACT, "Operators shall  register their vessels")      # spacing differs
+    assert c.heading == "Article 1" and c.match.startswith("Operators shall register") and c.after.startswith(" by 31")
+    c = article_context(tmp_path, ACT, "Article 2 This Regulation shall enter into force")
+    assert c is not None and c.match.startswith("Article 2")
+    assert article_context(tmp_path, ACT, "words that are not in the act at all") is None
+    assert article_context(tmp_path, "39999R9999", "Operators shall register their vessels") is None
+
+
+def test_case_reason_codes_and_via():
+    card = make_card(case_ids=["k1"])
+    d = make_decision(card, "case", who="J", case_id="k1", verdict="reject")
+    assert d["reason_code"] == "other" and d["via"] == "click"
+    assert make_decision(card, "case", who="J", case_id="k1", verdict="accept")["reason_code"] == ""
+    with pytest.raises(DecisionError):
+        make_decision(card, "case", who="J", case_id="k1", verdict="reject", reason_code="nonsense")
+    with pytest.raises(DecisionError):
+        make_decision(card, "case", who="J", case_id="k1", verdict="accept", via="robot")
+
+
+def test_impact_effect_lines():
+    from eurlex_ontology_generation.nonfit.catalog import Catalog
+    from eurlex_ontology_generation.nonfit.impact import effect
+    impact = {"constructs": {"validity": {"statements": 17, "gold_rows_credited": 10}}}
+    off = Catalog(approved=[], constructs=[], version="x")
+    e = effect("C-validity-01", ["k1"], off, impact, {"k1": {"gold": [{"gold_id": "39999R0001-001"}]}})
+    assert e["construct"] == "validity" and e["what"].startswith("switches on") and e["gold_rows"] == ["39999R0001-001"]
+    assert "17 'validity' statements" in e["measured"]
+    e = effect("C-new-99", ["39999R0001-002"], off, None, {})
+    assert e["construct"] == "" and "no extraction change" in e["what"] and e["gold_rows"] == ["39999R0001-002"]
+
+
+# ------------------------------------------------------------------ tiers: the agent's pre-judgement and its trust
+def _agent(**cases):
+    return {"approve": True, "sure": "high", "reason": "ok",
+            "cases": [{"case_id": k, "fits": f, "sure": s, "reason": "r", "reason_code": "" if f else "fits_schema"}
+                      for k, (f, s) in cases.items()]}
+
+
+def test_tiers_and_trust_gate_what_the_agent_may_decide():
+    from eurlex_ontology_generation.nonfit.review import card_tier, case_tier, trusted_tiers
+    card = make_card(case_ids=["k1", "k2", "k3"], gate={"passed": True})
+    agent = _agent(k1=(True, "high"), k2=(False, "high"), k3=(True, "medium"))
+    assert [case_tier(c) for c in agent["cases"]] == ["sure_fit", "sure_misfit", "unsure"]
+    assert card_tier(card, agent) == "needs_you" and card_tier(card, None) == "needs_you"
+    assert card_tier(make_card(case_ids=["k1"], gate={"passed": True}), _agent(k1=(True, "high"))) == "agent_approve"
+    s = card_states([card], [])[card.card_id]
+    assert decision_summary(card, s, agent=agent)["cases_out"] == []                  # misfit tier not trusted
+    trusted_summary = decision_summary(card, s, agent=agent, trusted={"sure_misfit"})
+    assert trusted_summary["cases_out"] == ["k2"] and trusted_summary["agent_rejected"] == 1
+    agr = {"tiers": {"sure_fit": {"agree": 24, "disagree": 1}, "sure_misfit": {"agree": 0, "disagree": 6},
+                     "unsure": {"agree": 3, "disagree": 2}}, "cards": {"agree": 8, "disagree": 5}}
+    assert trusted_tiers(agr) == {"sure_fit"}                                         # the live backtest's numbers
+    agr["tiers"]["sure_fit"] = {"agree": 8, "disagree": 0}
+    assert trusted_tiers(agr) == set()                                                # too few verdicts yet
+
+
+def test_agreement_counts_only_real_verdicts(tmp_path):
+    from eurlex_ontology_generation.nonfit.review import agreement
+    from eurlex_ontology_generation.nonfit.triage import card_key
+    card = make_card(case_ids=["k1", "k2", "k3"], gate={"passed": True})
+    b = Bundle(folder=tmp_path, cards=[card], cases={})
+    b.triage = {card.card_id: {"key": card_key(card, card.case_ids),
+                               "verdict": _agent(k1=(True, "high"), k2=(False, "high"), k3=(True, "high"))}}
+    append(b.decisions_path, make_decision(card, "case", who="J", case_id="k1", verdict="accept"))
+    append(b.decisions_path, make_decision(card, "case", who="J", case_id="k3", verdict="accept", via="group"))
+    append(b.decisions_path, make_decision(card, "approve_partial", who="J", cases_out=["k2"]))
+    a = agreement(b)
+    assert a["tiers"]["sure_fit"] == {"agree": 1, "disagree": 0}                      # k3 (group click) left out
+    assert a["tiers"]["sure_misfit"] == {"agree": 1, "disagree": 0}                   # k2 excluded = agent right
+    assert a["cards"]["agree"] == 1
+    b.triage[card.card_id]["key"] = "stale"                                           # card changed: verdict void
+    assert agreement(b)["tiers"]["sure_fit"] == {"agree": 0, "disagree": 0}
+
+
+def test_triage_writes_verdicts_and_pays_once(tmp_path, monkeypatch):
+    from eurlex_ontology_generation.nonfit import triage as T
+    from eurlex_ontology_generation.utils import llm_client
+    folder = _folder(tmp_path)
+    calls = []
+
+    def fake(backend, model, system, prompt, temperature, **kw):
+        calls.append(prompt)
+        ids = [line.split("]")[0][1:] for line in prompt.splitlines() if line.startswith("[")]
+        body = {"approve": True, "sure": "high", "reason": "fine",
+                "cases": [{"case_id": i, "fits": True, "sure": "high", "reason": "r", "reason_code": ""} for i in ids]}
+        return llm_client.LLMResult(json.dumps(body), "stop", 1000, 100)
+
+    monkeypatch.setattr(llm_client, "llm_chat", fake)
+    monkeypatch.setenv("LLM_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    assert T.main([str(folder), "--source", str(tmp_path)]) == 0
+    assert len(calls) == 2 and "CARD S-validity" in calls[0] and "Cards already approved" in calls[0]
+    b = load_bundle(folder)
+    assert b.agent(b.card("S-validity"))["cases"][0]["case_id"] == "k1"
+    T.main([str(folder), "--source", str(tmp_path)])
+    assert len(calls) == 2                                                            # cached: no second payment
+
+
+def test_app_with_agent_verdicts_and_stats_screen(tmp_path):
+    from eurlex_ontology_generation.nonfit.triage import card_key
+    folder = _folder(tmp_path)
+    b = load_bundle(folder)
+    tgt = b.card("S-validity")
+    line = {"key": card_key(tgt, tgt.case_ids), "card_id": "S-validity", "error": "",
+            "verdict": _agent(k1=(True, "high"), k2=(False, "medium"))}
+    (folder / "triage.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
+    at = _app(folder)
+    assert any(m.value.startswith("🤖 **Agent: does not fit** (not sure)") for m in at.markdown)
+    assert any(m.value.startswith("**If you approve:**") for m in at.markdown)
+    assert not any(e.label.startswith("✅ The agent is sure") for e in at.expander)    # not trusted: still asked
+    at.sidebar.radio(key="screen").set_value("stats").run()
+    assert not at.exception and any(m.value.startswith("**Can the agent be trusted?**") for m in at.markdown)

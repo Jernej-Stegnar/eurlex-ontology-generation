@@ -30,6 +30,15 @@ from .cards import Card
 
 ACTIONS = ("approve", "approve_partial", "reject", "edit", "merge", "one_off", "reopen", "case")
 CASE_VERDICTS = ("accept", "reject", "clear")
+# fixed reasons for rejecting a case (T21 rung 1): rejections become error categories per detector and card
+REJECT_REASONS = {
+    "fits_schema": "Not a gap: a plain duty / permission / prohibition holds it",
+    "wrong_card": "A real gap, but not what this card defines",
+    "not_normative": "Not a legal provision (recital, list, boilerplate)",
+    "quote_wrong": "Quote wrong or cut off",
+    "other": "Other",
+}
+VIA = ("click", "group")       # group = one click accepted or rejected a group the agent was sure about
 STATUS_OF = {"approve": "approved", "approve_partial": "approved", "reject": "rejected", "merge": "merged",
              "one_off": "one-off", "reopen": "proposed"}
 
@@ -42,10 +51,14 @@ def make_decision(card: Card, action: str, *, who: str, reason: str = "", cases_
                   name: str | None = None, definition: str | None = None, merge_into: str = "",
                   known_cards: set[str] | None = None, version: int = 1, now: dt.datetime | None = None,
                   case_id: str = "", verdict: str = "", extra_cases: list[str] | None = None,
-                  current_name: str | None = None, current_definition: str | None = None) -> dict:
+                  current_name: str | None = None, current_definition: str | None = None,
+                  reason_code: str = "", via: str = "click") -> dict:
     """Build and validate one decision line (does not write it).
 
     ``extra_cases``: cases merged into this card from other cards (a ``case`` verdict may name them).
+    ``reason_code`` (case lines): one of REJECT_REASONS for a rejection (default "other").
+    ``via`` (case lines): "click" for a case judged on its own, "group" for one click on a group of cases
+    the agent was sure about; only "click" lines count when the agent's agreement with the reviewer is measured.
     ``current_name`` / ``current_definition``: the card's text after earlier edits; an edit is compared with
     it (default: the card as drafted), so an edit back to the drafted text is possible.
     """
@@ -58,10 +71,16 @@ def make_decision(card: Card, action: str, *, who: str, reason: str = "", cases_
             raise DecisionError(f"case {case_id!r} is not on this card")
         if verdict not in CASE_VERDICTS:
             raise DecisionError(f"verdict must be one of {CASE_VERDICTS}")
+        if via not in VIA:
+            raise DecisionError(f"via must be one of {VIA}")
+        code = (reason_code or "other") if verdict == "reject" else ""
+        if code and code not in REJECT_REASONS:
+            raise DecisionError(f"reason_code must be one of {list(REJECT_REASONS)}")
         return {
             "at": (now or dt.datetime.now(dt.timezone.utc)).isoformat(timespec="seconds"),
             "who": who.strip(), "card_id": card.card_id, "card_version": version, "card_hash": card.content_hash(),
             "action": "case", "case_id": case_id, "verdict": verdict, "reason": reason.strip(),
+            "reason_code": code, "via": via,
             "cases_in": [], "cases_out": [], "merge_into": "", "edits": {},
         }
     cases_out = sorted(set(cases_out or []))
