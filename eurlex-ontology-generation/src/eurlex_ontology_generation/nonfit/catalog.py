@@ -1,7 +1,8 @@
 """P4: the approved catalog, and what the extraction agent is told about it.
 
 The catalog is replayed from the dashboard's decisions.jsonl: a card counts when its last status decision is
-approve / approve_partial (minus the excluded cases). Each approved card switches on one *construct* the agent
+approve / approve_partial (minus the excluded cases; plus cases merged in from other cards that were accepted
+on it with a ``case`` line, T21). Each approved card switches on one *construct* the agent
 may emit (``CONSTRUCTS``): most are an entry in a new top-level list ``eo_statements``; two are rule fields
 (``constraint_logic`` for combined conditions, ``parties`` for a duty held jointly). A construct with no
 approved card stays off, so the agent cannot use a term Jernej has not approved.
@@ -19,7 +20,7 @@ from pathlib import Path
 
 from .cards import Card, read_cards
 from .cases import Case, read_cases
-from .decisions import card_states, read
+from .decisions import card_states, merged_cases, read
 
 # construct key -> (cards that switch it on, where it lives, the allowed `kind` values, how to fill it)
 CONSTRUCTS: dict[str, dict] = {
@@ -97,14 +98,17 @@ class Catalog:
                            "approved": [asdict(a) for a in self.approved]}, ensure_ascii=False, indent=1)
 
 
-def _quotes(card: Card, cases: dict[str, Case], cases_in: list[str]) -> list[dict]:
+def _quotes(card: Card, cases: dict[str, Case], cases_in: list[str],
+            source_of: dict[str, Card] | None = None) -> list[dict]:
+    """``source_of``: case id -> the card it was merged from (its examples hold the quote of a gold-row case)."""
     from .review import _QUOTE
     out = []
     for cid in cases_in:
         if cid in cases:
             out.append({"case_id": cid, "CELEX": cases[cid].CELEX, "quote": cases[cid].quote})
         else:                                              # seed cards cite gold rows; quote from the example
-            ex = next((e.get("turtle", "") for e in card.examples if e.get("case_id") == cid), "")
+            src = (source_of or {}).get(cid, card)
+            ex = next((e.get("turtle", "") for e in src.examples if e.get("case_id") == cid), "")
             m = _QUOTE.search(ex)
             if m:
                 out.append({"case_id": cid, "CELEX": cid.split("-")[0], "quote": m.group(1).replace('\\"', '"')})
@@ -114,15 +118,21 @@ def _quotes(card: Card, cases: dict[str, Case], cases_in: list[str]) -> list[dic
 def build_catalog(cards: list[Card], decisions: list[dict], cases: dict[str, Case]) -> Catalog:
     states = card_states(cards, decisions)
     by_id = {c.card_id: c for c in cards}
+    merged = merged_cases(cards, states)
     approved = []
     for cid, s in states.items():
         card = by_id.get(cid)
         if card is None or s.status != "approved":
             continue
         cases_in = [x for x in card.case_ids if x not in s.cases_out]
+        # cases merged in from other cards count only once accepted on this card (T21 plan §2.4)
+        extra = [(x, src) for x, src in merged.get(cid, [])
+                 if s.case_verdicts.get(x, {}).get("verdict") == "accept"]
+        cases_in += [x for x, _ in extra]
+        source_of = {x: by_id[src] for x, src in extra}
         approved.append(ApprovedCard(card_id=cid, version=s.version, content_hash=card.content_hash(),
                                      name=s.name or card.name, definition=s.definition or card.definition,
-                                     cases_in=cases_in, quotes=_quotes(card, cases, cases_in)))
+                                     cases_in=cases_in, quotes=_quotes(card, cases, cases_in, source_of)))
     approved.sort(key=lambda a: a.card_id)
     ids = {a.card_id for a in approved}
     constructs = [k for k, v in CONSTRUCTS.items() if ids & set(v["cards"])]
