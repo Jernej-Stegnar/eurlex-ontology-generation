@@ -21,6 +21,8 @@ from typing import Any, Callable, Iterator
 
 import pandas as pd
 
+from ..utils.run_tables import FINAL, final_revisions
+
 # Same order and names as the scorer's extract.KINDS: the rule id "<chunk_id>#<n>" counts rules in this order.
 RULE_KINDS = ("permissions", "prohibitions", "duties", "obligations")
 RULE_TYPE = {"permissions": "permission", "prohibitions": "prohibition", "duties": "duty", "obligations": "duty"}
@@ -44,14 +46,13 @@ def _load(run: str | Path, d: str) -> pd.DataFrame:
 def load_run(run: str | Path) -> list[Chunk]:
     """Final ontology and text of every chunk of a run, in the scorer's order."""
     cand = _load(run, "ontology_candidates").drop_duplicates("chunk_id", keep="last").set_index("chunk_id")
-    rev = _load(run, "ontology_revisions")
-    rev = rev.drop_duplicates("chunk_id", keep="last").set_index("chunk_id") if len(rev) else rev
+    rev = final_revisions(_load(run, "ontology_revisions"))
     revw = _load(run, "ontology_reviews")
     texts = dict(zip(revw.chunk_id, revw.text)) if len(revw) else {}
     out = []
     for cid, c in cand.iterrows():
         src, txt = "candidate", c.ontology
-        if len(rev) and cid in rev.index and rev.loc[cid, "revision_status"] == "revised":
+        if len(rev) and cid in rev.index and rev.loc[cid, FINAL]:
             src, txt = "revision", rev.loc[cid, "ontology"]
         try:
             onto = json.loads(txt) if txt else None

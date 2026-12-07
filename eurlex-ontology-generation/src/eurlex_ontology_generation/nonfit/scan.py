@@ -27,6 +27,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import detectors as D
+from ..utils.run_tables import FINAL, final_revisions
 from .detectors import body_offsets, detect_output, detect_text
 from .record import NonFitRecord, read_jsonl, write_jsonl
 
@@ -47,8 +48,7 @@ def load_run(run: str) -> pd.DataFrame:
     if cand.empty:
         raise FileNotFoundError(f"no ontology_candidates in {run}")
     cand = cand.drop_duplicates("chunk_id", keep="last").set_index("chunk_id")
-    rev = _load(run, "ontology_revisions")
-    rev = rev.drop_duplicates("chunk_id", keep="last").set_index("chunk_id") if len(rev) else rev
+    rev = final_revisions(_load(run, "ontology_revisions"))
     texts = {}
     for d in ("ontology_reviews", "ontology_revisions", "ontology_candidates"):
         df = _load(run, d)
@@ -58,7 +58,7 @@ def load_run(run: str) -> pd.DataFrame:
     rows = []
     for cid, c in cand.iterrows():
         txt = c.ontology
-        if len(rev) and cid in rev.index and rev.loc[cid, "revision_status"] == "revised":
+        if len(rev) and cid in rev.index and rev.loc[cid, FINAL]:
             txt = rev.loc[cid, "ontology"]
         try:
             onto = json.loads(txt) if txt else None
