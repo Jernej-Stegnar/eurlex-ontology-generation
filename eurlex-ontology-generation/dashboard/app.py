@@ -205,30 +205,34 @@ def card_panel(card) -> None:
         if record(card, "edit", name=name, definition=definition, current_name=saved_name, current_definition=saved_def):
             st.rerun()
 
-    m = card.mapping
-    st.markdown(f"**Mapping: {MAPPING_LABEL.get(m.get('decision'), m.get('decision'))}** — "
-                + ", ".join(f"`{t}`" for t in m.get("terms", []))
-                + (f" ({m.get('relation')})" if m.get("relation") else ""))
-    if m.get("reason"):
-        st.markdown(f"*Why this mapping:* {m['reason']}")
-    if card.note:
-        st.info(card.note)
     sugg = card.gate.get("merge_suggestion")
     if sugg and s.status == "proposed":
         st.button(f"The gate suggests merging into {sugg} — open the merge screen", key=f"sugg-{cid}",
                   on_click=open_merge, args=(cid, sugg))
-    if card.tbox_ttl and m.get("decision") in ("new", "align"):
-        st.markdown("**New declarations this card adds**")
-        st.code(card.tbox_ttl, language="turtle")
 
     gate = card.gate or {}
-    with st.expander(("✅ Gate passed" if gate.get("passed") else "❌ Needs rework") + " — automatic checks",
-                     expanded=not gate.get("passed")):
-        for gname, chk in gate.get("checks", {}).items():
-            icon = {True: "✅", False: "❌", None: "➖"}[chk["ok"]]
-            st.markdown(f"{icon} **{gname}** {chk.get('detail', '')}")
-    if st.toggle("Technical: SHACL shape", key=f"tech-{cid}"):
+    if not gate.get("passed"):
+        with st.expander("❌ Needs rework — automatic checks", expanded=True):
+            gate_checks(gate)
+    # Jernej 2026-12-07: a focused default view; mapping, reasons, notes, Turtle and checks are one switch away
+    technical = st.toggle("Technical details (mapping, Turtle, checks)", key=f"tech-{cid}")
+    if technical:
+        m = card.mapping
+        st.markdown(f"**Mapping: {MAPPING_LABEL.get(m.get('decision'), m.get('decision'))}** — "
+                    + ", ".join(f"`{t}`" for t in m.get("terms", []))
+                    + (f" ({m.get('relation')})" if m.get("relation") else ""))
+        if m.get("reason"):
+            st.markdown(f"*Why this mapping:* {m['reason']}")
+        if card.note:
+            st.info(card.note)
+        if card.tbox_ttl and m.get("decision") in ("new", "align"):
+            st.markdown("**New declarations this card adds**")
+            st.code(card.tbox_ttl, language="turtle")
+        st.markdown("**SHACL shape**")
         st.code(card.shape_ttl or "(none)", language="turtle")
+        if gate.get("passed"):
+            st.markdown("**Automatic checks: ✅ passed**")
+            gate_checks(gate)
 
     # cases (T21 §2.1)
     summ = decision_summary(card, s, mine)
@@ -239,7 +243,7 @@ def card_panel(card) -> None:
     rows = case_rows(bundle, card, s, mine)
     first_open = next((r["case_id"] for r in rows if r["verdict"] is None), None)
     for r in rows:
-        case_card(card, r, expanded=r["case_id"] == first_open)
+        case_card(card, r, expanded=r["case_id"] == first_open, technical=technical)
     if card.misfits:
         st.markdown("**Cases it does not fit** (the drafter's own list)")
         for mf in card.misfits:
@@ -286,7 +290,13 @@ def card_panel(card) -> None:
                            + (" · " + " · ".join(extra) if extra else ""))
 
 
-def case_card(card, r: dict, expanded: bool) -> None:
+def gate_checks(gate: dict) -> None:
+    for gname, chk in gate.get("checks", {}).items():
+        icon = {True: "✅", False: "❌", None: "➖"}[chk["ok"]]
+        st.markdown(f"{icon} **{gname}** {chk.get('detail', '')}")
+
+
+def case_card(card, r: dict, expanded: bool, technical: bool = False) -> None:
     cid, case_id = card.card_id, r["case_id"]
     with st.expander(r["header"], expanded=expanded):
         meta = [f"`{case_id}`"]
@@ -301,7 +311,7 @@ def case_card(card, r: dict, expanded: bool) -> None:
         if r["why"]:
             st.caption(f"Why it did not fit: {r['why']}")
         if r["lines"]:
-            st.markdown("**Extracted now**")
+            st.markdown("**What our extractors make of it today**")
             for x in r["lines"]:
                 st.markdown(f"- {x['line']}  \n  <small>{', '.join(x['runs'])} · {x['how']}</small>",
                             unsafe_allow_html=True)
@@ -314,7 +324,7 @@ def case_card(card, r: dict, expanded: bool) -> None:
                 st.caption(f"{x['line']} — {', '.join(x['runs'])}, {x['how']}")
         for g in r["gold_lines"]:
             st.caption(g)
-        for e in r["examples"]:
+        for e in (r["examples"] if technical else []):
             st.markdown("**How this card encodes it**" + (f" — {e.get('note')}" if e.get("note") else ""))
             st.code(e.get("turtle", ""), language="turtle")
         if r["verdict"]:

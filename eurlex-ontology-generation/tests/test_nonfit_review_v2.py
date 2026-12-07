@@ -236,6 +236,13 @@ def test_app_accept_reject_approve_history(tmp_path):
     assert any(e.label.startswith("History (3)") for e in at.expander)
 
 
+def test_app_default_view_hides_technical_details(tmp_path):
+    at = _app(_folder(tmp_path))
+    assert not any(m.value.startswith("**Mapping:") for m in at.markdown) and len(at.code) == 0
+    next(t for t in at.toggle if t.key == "tech-S-validity").set_value(True).run()
+    assert any(m.value.startswith("**Mapping:") for m in at.markdown) and len(at.code) >= 2   # shape + example
+
+
 def test_app_edit_in_place_and_merge_screen(tmp_path):
     folder = _folder(tmp_path)
     at = _app(folder)
