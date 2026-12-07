@@ -107,6 +107,21 @@ def test_agent_batch_writes_what_merge_runner_and_scorer_read(tmp_path, monkeypa
     assert runner.check_agent_output(1, 3) is False            # a missing chunk fails the batch
 
 
+def test_agent_output_gets_provenance_like_a_pipeline_candidate(tmp_path):
+    """The merge and export read the normalized revision: its elements carry `source`, as the
+    pipeline's do (PR #6 smoke run 2026-12-07: 18 agent rules in the core layer, 0 evidence links).
+    The submitted candidate, which the scorer reads, is unchanged."""
+    _, params, _ = _run(tmp_path, FakeLLM([], default=submit(onto())))
+    d = Path(params["candidates_directory"]).parent
+    revs = pd.read_csv(d / "ontology_revisions" / "part_001.csv").set_index("chunk_id")
+    cand = pd.read_csv(d / "ontology_candidates" / "part_001.csv").set_index("chunk_id")
+    final = json.loads(revs.loc["32099L0001_2", "ontology"])
+    rules = [r for v in final["rights_model"].values() if isinstance(v, list) for r in v]
+    assert rules and all(r.get("source", {}).get("chunk_id") == "32099L0001_2" for r in rules)
+    submitted = json.loads(cand.loc["32099L0001_2", "ontology"])
+    assert all("source" not in r for v in submitted["rights_model"].values() if isinstance(v, list) for r in v)
+
+
 def test_rerun_of_a_batch_replaces_rows(tmp_path):
     _run(tmp_path, FakeLLM([], default=submit(onto())))
     _run(tmp_path, FakeLLM([], default=submit(onto())))

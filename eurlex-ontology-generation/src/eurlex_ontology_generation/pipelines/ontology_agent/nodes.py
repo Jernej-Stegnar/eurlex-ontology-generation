@@ -22,6 +22,7 @@ import pandas as pd
 from ...agent.extraction import AgentConfig, run_act
 from ...agent.extraction.tools import Act
 from ...utils.persist import append_dedup_csv
+from ...utils.provenance import attach_provenance
 
 ACCEPTED = ("accepted", "accepted_with_warnings")
 
@@ -84,6 +85,18 @@ def agent_extract_batch(
     for celex, act in acts.items():
         ids = [c for c in batch.loc[batch["CELEX"] == celex, "chunk_id"]]
         results += run_act(act, ids, cfg)
+
+    # The agent's final ontology gets the same `source` (CELEX, chunk, article, offsets,
+    # quoted span) as a pipeline candidate (ontology_generation), so its elements reach the
+    # merge and the export with their evidence. In place on the normalized ontology only:
+    # the submitted ontology, which the scorer reads for agent runs, is not changed.
+    segments = dict(zip(batch["chunk_id"], batch["segments"])) if "segments" in batch else {}
+    for r in results:
+        if r.normalized is not None and isinstance(texts.get(r.chunk_id), str):
+            seg = segments.get(r.chunk_id)
+            events = attach_provenance(r.normalized, texts[r.chunk_id], celex=r.CELEX, chunk_id=r.chunk_id,
+                                       segments=json.loads(seg) if isinstance(seg, str) and seg else None)
+            r.normalization_changes = list(r.normalization_changes or []) + events
 
     cand, rev, revw = [], [], []
     for r in results:
