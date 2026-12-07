@@ -29,14 +29,15 @@ from eurlex_ontology_generation.nonfit.decisions import (  # noqa: E402
     REJECT_REASONS, DecisionError, append, make_decision)
 from eurlex_ontology_generation.nonfit.impact import effect  # noqa: E402
 from eurlex_ontology_generation.nonfit.review import (  # noqa: E402
-    MAPPING_LABEL, TIER_LABEL, TRUST_MIN_LABELS, TRUST_MIN_RATE, VERDICT_ICON, agreement, badges, card_tier,
-    case_rows, counts, decision_summary, duplicate_check, load_bundle, merge_candidates, merge_effect, queue,
-    rejections, review_speed, trusted_tiers)
+    MAPPING_LABEL, TIER_LABEL, TRUST_MIN_LABELS, TRUST_MIN_RATE, VERDICT_ICON, agent_cases, agreement, badges,
+    card_tier, case_rows, counts, decision_summary, draw_sample, duplicate_check, load_bundle, merge_candidates,
+    merge_effect, queue, rejections, review_speed, sample_pool, sample_result, trusted_tiers)
 
 CATEGORIES = ["exception", "nested_condition", "sanction", "amendment", "validity", "other"]
 STATUS_ICON = {"proposed": "⚪", "approved": "🟢", "rejected": "🔴", "merged": "🔀", "one-off": "🟡", "orphaned": "⚫"}
 CARD_TIER_LABEL = {"needs_you": "Needs your judgement", "agent_approve": "The agent would approve",
-                   "agent_reject": "The agent would reject"}
+                   "agent_reject": "The agent would reject",
+                   "merge": "Belongs to an approved card: merge?"}
 
 
 def args() -> argparse.Namespace:
@@ -89,8 +90,9 @@ def record(card, action: str, **kw) -> bool:
 with st.sidebar:
     st.header("Non-fit review")
     st.text_input("Reviewer", value=st.session_state.get("who", "Jernej"), key="who")
-    screen = st.radio("Screen", ["review", "merge", "stats"], key="screen",
-                      format_func={"review": "Review", "merge": "Merge", "stats": "Stats"}.get, horizontal=True)
+    screen = st.radio("Screen", ["review", "check", "merge", "stats"], key="screen",
+                      format_func={"review": "Review", "check": "Check a sample", "merge": "Merge",
+                                   "stats": "Stats"}.get, horizontal=True)
     view = st.radio("View", ["queue", "rework", "decided", "all"], key="view",
                     format_func={"queue": "Queue (gate passed, open)", "rework": "Needs rework (gate failed)",
                                  "decided": "Decided", "all": "All cards"}.get)
@@ -176,8 +178,14 @@ def merge_screen() -> None:
 # ------------------------------------------------------------------ review screen
 def review_screen() -> None:
     rows = queue(bundle, view, cats)
-    order = {"needs_you": 0, "agent_approve": 1, "agent_reject": 2}
-    rows.sort(key=lambda cs: order[card_tier(cs[0], bundle.agent(cs[0]))])     # stable: keeps the queue order
+
+    def group_of(c) -> str:
+        if c.gate.get("rework", {}).get("action") == "merge" and not c.gate.get("passed"):
+            return "merge"
+        return card_tier(c, bundle.agent(c))
+
+    order = {"needs_you": 0, "merge": 1, "agent_approve": 2, "agent_reject": 3}
+    rows.sort(key=lambda cs: order[group_of(cs[0])])                            # stable: keeps the queue order
     if "card" not in st.session_state or st.session_state.card not in {c.card_id for c, _ in rows}:
         st.session_state.card = rows[0][0].card_id if rows else None
     left, right = st.columns([1, 2.4], gap="large")
@@ -187,8 +195,8 @@ def review_screen() -> None:
         # cards where the agent is unsure come first: that is where the reviewer's judgement is needed
         groups: dict[str, list] = {}
         for c, s in rows:
-            groups.setdefault(card_tier(c, bundle.agent(c)), []).append((c, s))
-        for tier in ("needs_you", "agent_approve", "agent_reject"):
+            groups.setdefault(group_of(c), []).append((c, s))
+        for tier in ("needs_you", "merge", "agent_approve", "agent_reject"):
             if not groups.get(tier):
                 continue
             st.caption(f"**{CARD_TIER_LABEL[tier]}** ({len(groups[tier])})")
@@ -241,9 +249,17 @@ def card_panel(card) -> None:
         st.markdown(f"**Agent:** {'approve' if agent.get('approve') else 'reject'} "
                     f"({'sure' if agent.get('sure') == 'high' else 'not sure'}) — {agent.get('reason', '')}")
     sugg = card.gate.get("merge_suggestion")
+    rw = card.gate.get("rework", {})
+    if rw.get("action") == "merge" and s.status == "proposed":
+        st.markdown(f"**Rework:** the agent says these cases are instances of the approved card {sugg} — "
+                    f"{rw.get('reason', '')}")
     if sugg and s.status == "proposed":
-        st.button(f"The gate suggests merging into {sugg} — open the merge screen", key=f"sugg-{cid}",
+        who_says = "The agent suggests" if rw.get("action") == "merge" else "The gate suggests"
+        st.button(f"{who_says} merging into {sugg} — open the merge screen", key=f"sugg-{cid}",
                   on_click=open_merge, args=(cid, sugg))
+    if rw.get("action") == "redraft":
+        st.caption("Redrafted by the agent after failing the automatic check: "
+                   + "; ".join(rw.get("previous_reasons", []))[:300])
 
     gate = card.gate or {}
     if not gate.get("passed"):
@@ -437,6 +453,100 @@ def case_card(card, r: dict, expanded: bool, technical: bool = False) -> None:
                 st.rerun()
 
 
+SAMPLES = folder / "samples.jsonl"         # one line per drawn sample (tier, seed, case ids): what a bulk step relied on
+
+
+def last_sample(tier: str) -> dict | None:
+    import json
+    if not SAMPLES.exists():
+        return None
+    lines = [json.loads(x) for x in SAMPLES.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return next((d for d in reversed(lines) if d["tier"] == tier), None)
+
+
+def check_screen() -> None:
+    """Rung 2: judge a random sample of one agent group; with no error in enough checks, apply the agent's
+    verdict to the rest of the group on open cards. Every sample verdict also counts towards the trust table."""
+    import datetime as dt
+    import json
+    st.subheader("Check a random sample of the agent's verdicts")
+    tier = st.segmented_control("Agent group", ["sure_misfit", "sure_fit"], format_func=TIER_LABEL.get,
+                                default="sure_misfit", key="chk_tier") or "sure_misfit"
+    pool = sample_pool(bundle, tier, states)
+    open_rest = sample_pool(bundle, tier, states, open_only=True)
+    st.caption(f"{len(pool)} cases in this group have no verdict of yours yet ({len(open_rest)} on open cards). "
+               f"A sample from all of them measures the agent; applying its verdict touches only open cards.")
+    cur = last_sample(tier)
+    c1, c2 = st.columns([0.3, 0.7])
+    n = c1.number_input("Sample size", min_value=1, max_value=max(1, len(pool)), value=min(20, max(1, len(pool))),
+                        key="chk_n")
+    if c2.button("Draw a new sample", key="chk_draw", disabled=not pool):
+        seed = int(dt.datetime.now().timestamp())
+        ids = draw_sample(pool, int(n), seed)
+        with SAMPLES.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                                 "who": st.session_state.get("who", ""), "tier": tier, "seed": seed,
+                                 "pool": len(pool), "cases": ids}) + "\n")
+        st.rerun()
+    if not cur:
+        st.info("Draw a sample to start.")
+        return
+    sample = [tuple(x) for x in cur["cases"]]
+    res = sample_result(bundle, sample, states)
+    st.markdown(f"**Sample of {res['size']}** (drawn {cur['at'][:16]}): {res['checked']} checked, "
+                f"{res['wrong']} where the agent was wrong"
+                + (f" → its error rate in this group is below **{res['bound']:.0%}** (95% confidence)"
+                   if res["checked"] else ""))
+    todo = [(cid_, k) for cid_, k in sample if states[cid_].case_verdicts.get(k, {}).get("via") != "sample"
+            and k not in states[cid_].case_verdicts]
+    if todo:
+        card_id, case_id = todo[0]
+        card = bundle.card(card_id)
+        r = next(x for x in case_rows(bundle, card, states[card_id], agent=bundle.agent(card)) if x["case_id"] == case_id)
+        st.divider()
+        st.markdown(f"**{states[card_id].name or card.name}** — {states[card_id].definition or card.definition}")
+        st.caption(f"{card_id} · case {case_id} · {len(todo)} left in this sample")
+        quote_in_article(r)
+        agent_line(r)
+        fits = bool(r["agent"].get("fits"))
+        code = None
+        if fits:
+            code = st.segmented_control("Why it does not fit (if the agent is wrong)", list(REJECT_REASONS),
+                                        format_func=REJECT_REASONS.get, key=f"chk-rc-{case_id}")
+        b1, b2 = st.columns(2)
+        if b1.button("The agent is right", type="primary", use_container_width=True, key=f"chk-ok-{case_id}"):
+            kw = ({"verdict": "accept"} if fits else
+                  {"verdict": "reject", "reason_code": r["agent"].get("reason_code") or "other"})
+            if record(card, "case", case_id=case_id, via="sample", reason="sample check: agent right", **kw):
+                st.rerun()
+        if b2.button("The agent is wrong", use_container_width=True, key=f"chk-no-{case_id}"):
+            kw = {"verdict": "reject", "reason_code": code or "other"} if fits else {"verdict": "accept"}
+            if record(card, "case", case_id=case_id, via="sample", reason="sample check: agent wrong", **kw):
+                st.rerun()
+        return
+    st.divider()
+    if res["wrong"] == 0 and res["checked"] >= TRUST_MIN_LABELS and open_rest:
+        verdict = "accept" if tier == "sure_fit" else "reject"
+        if st.button(f"Apply the agent's verdict ({verdict}) to the {len(open_rest)} remaining cases on open cards",
+                     type="primary", key="chk_apply"):
+            by_card = {c.card_id: c for c in bundle.cards}
+            for card_id, case_id in open_rest:
+                card = by_card[card_id]
+                code = agent_cases(bundle.agent(card)).get(case_id, {}).get("reason_code") or "other"
+                record(card, "case", case_id=case_id, verdict=verdict, via="group",
+                       reason_code=code if verdict == "reject" else "",
+                       reason=f"agent group applied after a sample of {res['checked']} with 0 errors "
+                              f"(error below {res['bound']:.0%}, 95%)")
+            st.rerun()
+    elif res["wrong"]:
+        st.warning(f"The agent was wrong {res['wrong']} time(s): its verdicts in this group stay suggestions; "
+                   "judge these cases on their cards.")
+    elif res["checked"] < TRUST_MIN_LABELS:
+        st.info(f"At least {TRUST_MIN_LABELS} checks are needed before the group can be applied.")
+    else:
+        st.success("Sample done; no open cases left in this group.")
+
+
 def stats_screen() -> None:
     st.subheader("How the review goes")
     sp = review_speed(bundle.decisions())
@@ -471,5 +581,7 @@ if screen == "merge":
     merge_screen()
 elif screen == "stats":
     stats_screen()
+elif screen == "check":
+    check_screen()
 else:
     review_screen()

@@ -377,3 +377,86 @@ def test_app_with_agent_verdicts_and_stats_screen(tmp_path):
     assert not any(e.label.startswith("✅ The agent is sure") for e in at.expander)    # not trusted: still asked
     at.sidebar.radio(key="screen").set_value("stats").run()
     assert not at.exception and any(m.value.startswith("**Can the agent be trusted?**") for m in at.markdown)
+
+
+# ------------------------------------------------------------------ rung 2: sample checks and the rework loop
+def test_error_bound_values():
+    from eurlex_ontology_generation.nonfit.review import error_bound
+    assert round(error_bound(20, 0), 3) == 0.139 and round(error_bound(45, 0), 3) == 0.064
+    assert 0.39 < error_bound(10, 1) < 0.40                       # Clopper-Pearson, one error in 10
+    assert error_bound(0, 0) == 1.0 and error_bound(5, 5) == 1.0
+
+
+def test_sample_pool_draw_and_result(tmp_path):
+    from eurlex_ontology_generation.nonfit.review import draw_sample, sample_pool, sample_result
+    from eurlex_ontology_generation.nonfit.triage import card_key
+    a = make_card(card_id="C-a", case_ids=["k1", "k2", "k3"], gate={"passed": True})
+    b_ = make_card(card_id="C-b", case_ids=["k4"], gate={"passed": True})
+    b = Bundle(folder=tmp_path, cards=[a, b_], cases={})
+    b.triage = {"C-a": {"key": card_key(a, a.case_ids), "verdict": _agent(k1=(False, "high"), k2=(False, "high"),
+                                                                           k3=(True, "high"))},
+                "C-b": {"key": card_key(b_, b_.case_ids), "verdict": _agent(k4=(False, "high"))}}
+    append(b.decisions_path, make_decision(b_, "approve", who="J"))
+    assert sample_pool(b, "sure_misfit") == [("C-a", "k1"), ("C-a", "k2"), ("C-b", "k4")]
+    assert sample_pool(b, "sure_misfit", open_only=True) == [("C-a", "k1"), ("C-a", "k2")]
+    s = draw_sample(sample_pool(b, "sure_misfit"), 2, seed=7)
+    assert s == draw_sample(sample_pool(b, "sure_misfit"), 2, seed=7) and len(s) == 2      # reproducible
+    append(b.decisions_path, make_decision(a, "case", who="J", case_id="k1", verdict="reject", via="sample"))
+    append(b.decisions_path, make_decision(b_, "case", who="J", case_id="k4", verdict="accept", via="sample"))
+    r = sample_result(b, [("C-a", "k1"), ("C-b", "k4")])
+    assert (r["checked"], r["wrong"]) == (2, 1) and r["bound"] > 0.9
+    assert ("C-a", "k1") not in sample_pool(b, "sure_misfit")                              # judged: out of the pool
+
+
+def test_app_check_screen_writes_sample_verdicts(tmp_path):
+    from eurlex_ontology_generation.nonfit.triage import card_key
+    folder = _folder(tmp_path)
+    b = load_bundle(folder)
+    tgt = b.card("S-validity")
+    line = {"key": card_key(tgt, tgt.case_ids), "card_id": "S-validity", "error": "",
+            "verdict": _agent(k1=(False, "high"), k2=(True, "high"))}
+    (folder / "triage.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
+    at = _app(folder)
+    at.sidebar.radio(key="screen").set_value("check").run()
+    _button(at, "chk_draw").click().run()
+    assert not at.exception and (folder / "samples.jsonl").exists()
+    _button(at, "chk-ok-k1").click().run()
+    d = read(folder / "decisions.jsonl")[-1]
+    assert (d["case_id"], d["verdict"], d["via"], d["reason_code"]) == ("k1", "reject", "sample", "fits_schema")
+    assert any("1 checked, 0 where the agent was wrong" in m.value for m in at.markdown)
+
+
+def test_rework_merges_or_redrafts_and_logs_every_paid_call(tmp_path, monkeypatch):
+    from eurlex_ontology_generation.nonfit import gate as G
+    from eurlex_ontology_generation.nonfit import rework as R
+    from eurlex_ontology_generation.nonfit.cards import read_cards, write_cards
+    from eurlex_ontology_generation.nonfit.cluster import Cluster, write_clusters
+    from eurlex_ontology_generation.utils import llm_client
+    seed = make_card(card_id="S-validity", origin="seed", case_ids=["k1"], gate={"passed": True})
+    f1 = make_card(card_id="C-validity-02", case_ids=["k2"], cluster_id="validity-02", gate={"passed": False, "reasons": ["shacl: x"]})
+    f2 = make_card(card_id="C-validity-03", case_ids=["k3"], cluster_id="validity-03", gate={"passed": False, "reasons": ["terms: y"]})
+    write_cards([seed, f1, f2], tmp_path / "cards.json")
+    write_cases([case("k1"), case("k2"), case("k3")], tmp_path / "cases.jsonl")
+    write_clusters([Cluster("validity-02", "validity", ["k2"], [ACT]), Cluster("validity-03", "validity", ["k3"], [ACT])],
+                   tmp_path / "clusters.json")
+    append(tmp_path / "decisions.jsonl", make_decision(seed, "approve", who="J"))
+    draft = {"name": "Deadline", "definition": "A date.", "mapping": {"decision": "reuse", "terms": ["odrl:dateTime"],
+             "relation": "", "reason": "r"}, "tbox_ttl": "", "shape_ttl": "", "examples": [], "misfits": []}
+
+    def fake(backend, model, system, prompt, temperature, **kw):
+        body = ({"action": "merge", "merge_into": "S-validity", "reason": "instance of S-validity", "draft": None}
+                if "validity-02" in prompt else {"action": "redraft", "merge_into": "", "reason": "fixed", "draft": draft})
+        return llm_client.LLMResult(json.dumps(body), "stop", 1000, 100)
+
+    monkeypatch.setattr(llm_client, "llm_chat", fake)
+    monkeypatch.setattr(G, "run_gate", lambda card, ctx, earlier: {"passed": True, "checks": {}, "reasons": [],
+                                                                    "merge_suggestion": ""})
+    monkeypatch.setenv("LLM_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    assert R.main([str(tmp_path), "--no-reasoner", "--cdm-props", str(tmp_path / "none.csv")]) == 0
+    cards = {c.card_id: c for c in read_cards(tmp_path / "cards.json")}
+    assert cards["C-validity-02"].gate["merge_suggestion"] == "S-validity" and not cards["C-validity-02"].gate["passed"]
+    assert cards["C-validity-03"].gate["passed"] and cards["C-validity-03"].name == "Deadline"
+    assert cards["C-validity-03"].gate["rework"]["previous_reasons"] == ["terms: y"]
+    assert (tmp_path / "cards.before-t21-rework.json").exists()
+    log = [json.loads(x) for x in (tmp_path / "rework_llm.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [x["outcome"] for x in log] == ["merge", "redraft"]

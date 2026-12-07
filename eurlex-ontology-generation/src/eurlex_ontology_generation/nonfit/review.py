@@ -100,7 +100,8 @@ def queue(bundle: Bundle, view: str = "queue", categories: list[str] | None = No
     for c in bundle.cards:
         s = states[c.card_id]
         passed = bool(c.gate.get("passed"))
-        keep = {"queue": passed and s.status == "proposed", "rework": not passed,
+        to_merge = c.gate.get("rework", {}).get("action") == "merge"     # rework found it belongs to an approved card
+        keep = {"queue": (passed or to_merge) and s.status == "proposed", "rework": not passed,
                 "decided": s.status != "proposed", "all": True}[view]
         if keep and (not categories or c.category in categories):
             rows.append((c, s))
@@ -402,9 +403,9 @@ def human_labels(bundle: Bundle, states: dict[str, CardState] | None = None) -> 
             continue
         for cid in c.case_ids:
             v = s.case_verdicts.get(cid)
-            if v and v.get("via", "click") == "click":
-                out.append({"card_id": c.card_id, "case_id": cid, "label": v["verdict"], "source": "click",
-                            "reason_code": v.get("reason_code", "")})
+            if v and v.get("via", "click") in ("click", "sample"):
+                out.append({"card_id": c.card_id, "case_id": cid, "label": v["verdict"],
+                            "source": v.get("via", "click"), "reason_code": v.get("reason_code", "")})
             elif v:
                 continue
             elif cid in s.cases_out:
@@ -483,6 +484,65 @@ def rejections(bundle: Bundle, states: dict[str, CardState] | None = None) -> di
     out["detector_precision"] = {d: {**v, "precision": round(v["accept"] / (v["accept"] + v["reject"]), 2)}
                                  for d, v in sorted(seen.items())}
     return out
+
+
+# ------------------------------------------------------------------ rung 2: check a random sample of an agent group
+def sample_pool(bundle: Bundle, tier: str, states: dict[str, CardState] | None = None,
+                open_only: bool = False) -> list[tuple[str, str]]:
+    """(card_id, case_id) of every own case the agent put in ``tier`` that has no verdict of the reviewer yet.
+    ``open_only``: only cards still proposed (where applying a verdict changes something)."""
+    states = states or bundle.states()
+    out = []
+    for c in bundle.cards:
+        s = states.get(c.card_id)
+        if s is None or s.status == "merged" or (open_only and s.status != "proposed"):
+            continue
+        by_case = agent_cases(bundle.agent(c))
+        for cid in c.case_ids:
+            if case_tier(by_case.get(cid)) == tier and cid not in s.case_verdicts and cid not in s.cases_out:
+                out.append((c.card_id, cid))
+    return out
+
+
+def draw_sample(pool: list[tuple[str, str]], n: int, seed: int) -> list[tuple[str, str]]:
+    import random
+    return random.Random(seed).sample(pool, min(n, len(pool)))
+
+
+def error_bound(n: int, wrong: int, confidence: float = 0.95) -> float:
+    """One-sided Clopper-Pearson upper bound on the agent's error rate after ``wrong`` errors in ``n`` checks
+    (with 0 errors: 1 - (1 - confidence)^(1/n), e.g. n = 20 → 13.9%)."""
+    import math
+    if n <= 0:
+        return 1.0
+    if wrong >= n:
+        return 1.0
+    alpha = 1 - confidence
+
+    def cdf(p: float) -> float:
+        return sum(math.comb(n, k) * p ** k * (1 - p) ** (n - k) for k in range(wrong + 1))
+
+    lo, hi = wrong / n, 1.0
+    for _ in range(60):                          # cdf falls as p rises: find p with cdf(p) = alpha
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if cdf(mid) > alpha else (lo, mid)
+    return hi
+
+
+def sample_result(bundle: Bundle, sample: list[tuple[str, str]], states: dict[str, CardState] | None = None) -> dict:
+    """How the agent did on a sample: checked so far, wrong, and the error bound."""
+    states = states or bundle.states()
+    by_card = {c.card_id: c for c in bundle.cards}
+    checked = wrong = 0
+    for card_id, cid in sample:
+        v = states[card_id].case_verdicts.get(cid)
+        if not v or v.get("via") != "sample":
+            continue
+        a = agent_cases(bundle.agent(by_card[card_id])).get(cid, {})
+        checked += 1
+        wrong += (v["verdict"] == "accept") != bool(a.get("fits"))
+    return {"size": len(sample), "checked": checked, "wrong": wrong,
+            "bound": error_bound(checked, wrong) if checked else None}
 
 
 def review_speed(decisions: list[dict], max_gap_s: int = 600) -> dict:

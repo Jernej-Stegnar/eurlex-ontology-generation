@@ -38,7 +38,9 @@ REJECT_REASONS = {
     "quote_wrong": "Quote wrong or cut off",
     "other": "Other",
 }
-VIA = ("click", "group")       # group = one click accepted or rejected a group the agent was sure about
+# click = a case judged on its own card; sample = judged as one of a random sample of an agent group (T21 rung 2);
+# group = one click applied the agent's verdict to many cases (not a verdict of the reviewer's own)
+VIA = ("click", "sample", "group")
 STATUS_OF = {"approve": "approved", "approve_partial": "approved", "reject": "rejected", "merge": "merged",
              "one_off": "one-off", "reopen": "proposed"}
 
