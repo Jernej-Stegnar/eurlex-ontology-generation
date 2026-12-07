@@ -44,7 +44,7 @@ def _pattern(quote: str) -> re.Pattern | None:
     return re.compile(r"\W+".join(re.escape(w) for w in words), re.I | re.U)
 
 
-def article_context(source_dir: str | Path, celex: str, quote: str, window: int = 700) -> Context | None:
+def article_context(source_dir: str | Path, celex: str, quote: str, window: int = 250) -> Context | None:
     """The block (article, annex, preamble) holding the quote, cut to ``window`` characters on each side.
 
     None when the act has no official text here or the quote is found nowhere in it."""
