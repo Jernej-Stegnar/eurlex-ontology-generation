@@ -383,7 +383,7 @@ def sure_group(card, rows: list[dict]) -> None:
                      f"open to check or reject one", expanded=False):
         for r in rows:
             c1, c2 = st.columns([0.85, 0.15])
-            c1.markdown(f"**{r['act']} {r['article']}** — {r['agent'].get('reason', '')}")
+            c1.markdown(f"**{(r['act'] + ' ' + r['article']).strip()}** — {r['agent'].get('reason', '')}")
             if c2.button("Reject", key=f"grej-{cid}-{r['case_id']}", use_container_width=True):
                 if record(card, "case", case_id=r["case_id"], verdict="reject", reason_code="other",
                           reason="overrode the agent's 'sure: fits'", extra_cases=[x for x, _ in merged.get(cid, [])]):
