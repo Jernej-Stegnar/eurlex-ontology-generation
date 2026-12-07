@@ -155,11 +155,12 @@ def generate_partial_ontologies(
     repair: dict | None = None,
     seed: int | None = None,
     drop_recitals: bool = False,
+    rule_quote: bool = False,       # T19 3.1a: each rule carries a verbatim quote (off by default)
 ) -> pd.DataFrame:
 
     # The system prompt carries the controlled vocabulary; render it once.
     rendered_system_prompt = render_prompt(system_prompt, vocabulary_path)
-    schema_model = build_ontology_model(vocabulary_path) if structured_output else None
+    schema_model = build_ontology_model(vocabulary_path, rule_quote=rule_quote) if structured_output else None
     # corrects unsupported values before the cleanup would remove them (utils/repair.py)
     repairer = build_repairer(repair, vocabulary_path)
 

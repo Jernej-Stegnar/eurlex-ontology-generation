@@ -128,3 +128,20 @@ def test_rerun_of_a_batch_replaces_rows(tmp_path):
     d = tmp_path / "data"
     for name in ("ontology_candidates", "ontology_revisions", "ontology_reviews"):
         assert len(pd.read_csv(d / name / "part_001.csv")) == 2
+
+
+def test_constructs_are_on_by_default_and_only_chunks_restricts(tmp_path):
+    """T16 P4 (Jernej 2026-12-01): base params switch the approved catalog on; only_chunks re-extracts a subset."""
+    import yaml
+    base = yaml.safe_load((ROOT / "conf" / "base" / "parameters_ontology_agent.yml").read_text(encoding="utf-8"))
+    default = base["ontology_agent"]["eo_catalog_dir"]
+    assert default == "eo_catalog.json"
+    parts, batches = _project(tmp_path)
+    batch = select_chunk_batch(batches, 1, 1, parts)
+    params = {**_agent_params(tmp_path), "eo_catalog_dir": default, "only_chunks": ["32099L0001_2"]}
+    llm = FakeLLM([], default=submit(onto()))
+    summary = agent_extract_batch(batch, parts, 1, 1, params, "SYSTEM {core_types}", "TEXT:\n{text}", None, llm=llm)
+    assert summary["chunks"] == 1
+    cand = pd.read_csv(Path(params["candidates_directory"]) / "part_001.csv")
+    assert list(cand.chunk_id) == ["32099L0001_2"] and cand.eo_catalog.iloc[0] == "d3e9c274b853"
+    assert "APPROVED EXTENSION CONSTRUCTS (catalog d3e9c274b853)" in llm.calls[0]["messages"][0]["content"]

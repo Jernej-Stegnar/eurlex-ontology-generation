@@ -137,13 +137,14 @@ def revise_ontologies(
     missing_items: dict | None = None,
     seed: int | None = None,
     drop_recitals: bool = False,
+    rule_quote: bool = False,       # T19 3.1a: keep the rules' verbatim quotes in the revision schema
 ) -> pd.DataFrame:
     """Revise the chunks of one batch whose review requires it. After the LLM rewrites
     the ontology, every item of the review's to_add list gets an outcome, one small
     LLM call per item still missing (missing_items.py): column to_add_resolution."""
 
     rendered_system_prompt = render_prompt(system_prompt, vocabulary_path)
-    schema_model = build_ontology_model(vocabulary_path) if json_mode else None
+    schema_model = build_ontology_model(vocabulary_path, rule_quote=rule_quote) if json_mode else None
     # corrects unsupported values before the normaliser would remove them (utils/repair.py)
     repairer = build_repairer(repair, vocabulary_path)
 

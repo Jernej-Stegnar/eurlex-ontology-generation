@@ -45,6 +45,7 @@ def create_pipeline(**kwargs) -> Pipeline:
                     "params:ontology_generation.repair",
                     "params:ontology_generation.seed",
                     "params:ontology_generation.drop_recital_rules",
+                    "params:ontology_generation.rule_quote",
                 ],
                 outputs="ontology_candidates_batch",
                 name="generate_partial_ontologies_node",
