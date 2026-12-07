@@ -5,12 +5,16 @@
 (or set NONFIT_CARDS_DIR). Reads cards.json, cases.jsonl and rules.json from that folder; every click
 appends one line to decisions.jsonl there (append-only; the card's state is replayed from it).
 
-Two screens: Review (one card: name and definition editable in place, one expander per case with Accept /
-Reject, the card decision) and Merge (rank candidate targets by three criteria, see the records a merge moves).
+Three screens: Review (one card: name and definition editable in place, its cases grouped by the agent's
+pre-judgement, the card decision), Merge (rank candidate targets by three criteria, see the records a merge
+moves) and Stats (how often the agent agrees with the reviewer, rejections by reason and detector, speed).
+The agent's pre-judgement (triage.jsonl, nonfit/triage.py) only groups cases; a group is collapsed or applied
+by default only once its agreement with the reviewer's own verdicts is measured (review.trusted_tiers).
 """
 from __future__ import annotations
 
 import argparse
+import html
 import os
 import sys
 from pathlib import Path
@@ -19,24 +23,34 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from eurlex_ontology_generation.nonfit.decisions import DecisionError, append, make_decision  # noqa: E402
+from eurlex_ontology_generation.nonfit.catalog import build_catalog  # noqa: E402
+from eurlex_ontology_generation.nonfit.context import article_context  # noqa: E402
+from eurlex_ontology_generation.nonfit.decisions import (  # noqa: E402
+    REJECT_REASONS, DecisionError, append, make_decision)
+from eurlex_ontology_generation.nonfit.impact import effect  # noqa: E402
 from eurlex_ontology_generation.nonfit.review import (  # noqa: E402
-    MAPPING_LABEL, VERDICT_ICON, badges, case_rows, counts, decision_summary, duplicate_check, load_bundle,
-    merge_candidates, merge_effect, queue)
+    MAPPING_LABEL, TIER_LABEL, TRUST_MIN_LABELS, TRUST_MIN_RATE, VERDICT_ICON, agreement, badges, card_tier,
+    case_rows, counts, decision_summary, duplicate_check, load_bundle, merge_candidates, merge_effect, queue,
+    rejections, review_speed, trusted_tiers)
 
 CATEGORIES = ["exception", "nested_condition", "sanction", "amendment", "validity", "other"]
 STATUS_ICON = {"proposed": "⚪", "approved": "🟢", "rejected": "🔴", "merged": "🔀", "one-off": "🟡", "orphaned": "⚫"}
+CARD_TIER_LABEL = {"needs_you": "Needs your judgement", "agent_approve": "The agent would approve",
+                   "agent_reject": "The agent would reject"}
 
 
-def cards_dir() -> Path:
+def args() -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cards-dir", default=os.environ.get("NONFIT_CARDS_DIR", "data/08_reporting/nonfit_cards"))
+    ap.add_argument("--source", default=os.environ.get(
+        "NONFIT_SOURCE_DIR", str(Path(__file__).resolve().parents[1] / "evaluation" / "gold" / "source")))
     a, _ = ap.parse_known_args(sys.argv[1:])
-    return Path(a.cards_dir)
+    return a
 
 
 st.set_page_config(page_title="Non-fit review", layout="wide")
-folder = cards_dir()
+A = args()
+folder = Path(A.cards_dir)
 if not (folder / "cards.json").exists():
     st.error(f"No cards.json in {folder}. Run `python -m eurlex_ontology_generation.nonfit.propose` first.")
     st.stop()
@@ -44,6 +58,9 @@ bundle = load_bundle(folder)
 states = bundle.states()
 merged = bundle.merged(states)
 known = {c.card_id for c in bundle.cards}
+agr = agreement(bundle, states)
+trusted = trusted_tiers(agr)
+catalog = build_catalog(bundle.cards, bundle.decisions(), bundle.cases)
 
 
 def open_merge(source: str, target: str = "") -> None:
@@ -72,8 +89,8 @@ def record(card, action: str, **kw) -> bool:
 with st.sidebar:
     st.header("Non-fit review")
     st.text_input("Reviewer", value=st.session_state.get("who", "Jernej"), key="who")
-    screen = st.radio("Screen", ["review", "merge"], key="screen",
-                      format_func={"review": "Review cards", "merge": "Merge cards"}.get, horizontal=True)
+    screen = st.radio("Screen", ["review", "merge", "stats"], key="screen",
+                      format_func={"review": "Review", "merge": "Merge", "stats": "Stats"}.get, horizontal=True)
     view = st.radio("View", ["queue", "rework", "decided", "all"], key="view",
                     format_func={"queue": "Queue (gate passed, open)", "rework": "Needs rework (gate failed)",
                                  "decided": "Decided", "all": "All cards"}.get)
@@ -159,19 +176,29 @@ def merge_screen() -> None:
 # ------------------------------------------------------------------ review screen
 def review_screen() -> None:
     rows = queue(bundle, view, cats)
+    order = {"needs_you": 0, "agent_approve": 1, "agent_reject": 2}
+    rows.sort(key=lambda cs: order[card_tier(cs[0], bundle.agent(cs[0]))])     # stable: keeps the queue order
     if "card" not in st.session_state or st.session_state.card not in {c.card_id for c, _ in rows}:
         st.session_state.card = rows[0][0].card_id if rows else None
     left, right = st.columns([1, 2.4], gap="large")
 
     with left:
         st.subheader(f"{len(rows)} cards")
+        # cards where the agent is unsure come first: that is where the reviewer's judgement is needed
+        groups: dict[str, list] = {}
         for c, s in rows:
-            label = (f"{STATUS_ICON.get(s.status, '')} {s.name or c.name}  \n"
-                     f"{c.support_acts} acts · {c.support_cases} cases · {' · '.join(badges(c)[:2])}")
-            if st.button(label, key=f"open-{c.card_id}", use_container_width=True,
-                         type="primary" if c.card_id == st.session_state.card else "secondary"):
-                st.session_state.card = c.card_id
-                st.rerun()
+            groups.setdefault(card_tier(c, bundle.agent(c)), []).append((c, s))
+        for tier in ("needs_you", "agent_approve", "agent_reject"):
+            if not groups.get(tier):
+                continue
+            st.caption(f"**{CARD_TIER_LABEL[tier]}** ({len(groups[tier])})")
+            for c, s in groups[tier]:
+                label = (f"{STATUS_ICON.get(s.status, '')} {s.name or c.name}  \n"
+                         f"{c.support_acts} acts · {c.support_cases} cases · {' · '.join(badges(c)[:2])}")
+                if st.button(label, key=f"open-{c.card_id}", use_container_width=True,
+                             type="primary" if c.card_id == st.session_state.card else "secondary"):
+                    st.session_state.card = c.card_id
+                    st.rerun()
 
     with right:
         card = bundle.card(st.session_state.card) if st.session_state.card else None
@@ -189,6 +216,7 @@ def card_panel(card) -> None:
                + " · ".join(badges(card)))
     if s.status in ("rejected", "merged") and (s.reason or s.merge_into):
         st.caption(f"Reason: {s.reason} {('→ merged into ' + s.merge_into) if s.merge_into else ''}")
+    agent = bundle.agent(card)
 
     # name and definition, editable in place (T21 §2.3)
     saved_name, saved_def = s.name or card.name, s.definition or card.definition
@@ -205,6 +233,13 @@ def card_panel(card) -> None:
         if record(card, "edit", name=name, definition=definition, current_name=saved_name, current_definition=saved_def):
             st.rerun()
 
+    # what an approval changes (T21 rung 1) and what the agent thinks of the card
+    eff = effect(cid, card.case_ids, catalog, bundle.impact, bundle.rules)
+    st.markdown(f"**If you approve:** it {eff['what']}" + (f"; {eff['measured']}" if eff["measured"] else "")
+                + f". Gold rows behind its cases: {len(eff['gold_rows'])}.")
+    if agent:
+        st.markdown(f"**Agent:** {'approve' if agent.get('approve') else 'reject'} "
+                    f"({'sure' if agent.get('sure') == 'high' else 'not sure'}) — {agent.get('reason', '')}")
     sugg = card.gate.get("merge_suggestion")
     if sugg and s.status == "proposed":
         st.button(f"The gate suggests merging into {sugg} — open the merge screen", key=f"sugg-{cid}",
@@ -234,16 +269,20 @@ def card_panel(card) -> None:
             st.markdown("**Automatic checks: ✅ passed**")
             gate_checks(gate)
 
-    # cases (T21 §2.1)
-    summ = decision_summary(card, s, mine)
+    # cases (T21 §2.1), grouped by the agent's pre-judgement: only what it is unsure about is asked
+    summ = decision_summary(card, s, mine, agent, trusted)
     st.markdown(f"**Cases** — {summ['accepted']} accepted · {summ['rejected']} rejected · "
                 f"{summ['unreviewed']} unreviewed"
                 + (f" · merged in: {summ['merged_accepted']} accepted, {summ['merged_rejected']} rejected, "
                    f"{summ['merged_open']} to review" if mine else ""))
-    rows = case_rows(bundle, card, s, mine)
-    first_open = next((r["case_id"] for r in rows if r["verdict"] is None), None)
-    for r in rows:
+    rows = case_rows(bundle, card, s, mine, agent)
+    collapsed = [r for r in rows if r["verdict"] is None and r["tier"] == "sure_fit" and "sure_fit" in trusted]
+    asked = [r for r in rows if r not in collapsed]
+    first_open = next((r["case_id"] for r in asked if r["verdict"] is None), None)
+    for r in asked:
         case_card(card, r, expanded=r["case_id"] == first_open, technical=technical)
+    if collapsed:
+        sure_group(card, collapsed)
     if card.misfits:
         st.markdown("**Cases it does not fit** (the drafter's own list)")
         for mf in card.misfits:
@@ -252,7 +291,9 @@ def card_panel(card) -> None:
     # card decision
     st.divider()
     st.markdown("**Card decision**")
-    if summ["stale"]:
+    if summ["stale_by_agent"]:
+        st.info("The agent rejects cases your approval on record kept; approve again only if you agree.")
+    elif summ["stale"]:
         st.warning("The approval on record excludes other cases than the ones now rejected: approve again to apply.")
     st.caption(f"Approve writes: {summ['label']}" if summ["possible"]
                else "All cases are rejected: reject the card or mark it one-off.")
@@ -296,9 +337,52 @@ def gate_checks(gate: dict) -> None:
         st.markdown(f"{icon} **{gname}** {chk.get('detail', '')}")
 
 
+def quote_in_article(r: dict) -> None:
+    """The quote highlighted inside its article; the bare quote when it cannot be located."""
+    ctx = article_context(A.source, r["act"], r["quote"]) if r["quote"] else None
+    if ctx is None:
+        if r["quote"]:
+            st.markdown(f"> {r['quote']}")
+        return
+    body = (html.escape(ctx.before) + f"<mark><b>{html.escape(ctx.match)}</b></mark>" + html.escape(ctx.after))
+    body = body.replace("\n", "<br>")
+    st.markdown(f"<div style='font-size:0.92em;line-height:1.45'><b>{html.escape(ctx.heading)}</b><br>{body}</div>",
+                unsafe_allow_html=True)
+
+
+def agent_line(r: dict) -> None:
+    v = r["agent"]
+    if not v:
+        return
+    what = "fits" if v.get("fits") else "does not fit"
+    sure = "sure" if v.get("sure") == "high" else "not sure"
+    code = f" · {REJECT_REASONS[v['reason_code']]}" if v.get("reason_code") in REJECT_REASONS else ""
+    st.markdown(f"🤖 **Agent: {what}** ({sure}){code} — {v.get('reason', '')}")
+
+
+def sure_group(card, rows: list[dict]) -> None:
+    """Cases the agent is sure fit, in a tier the reviewer's verdicts have confirmed: one line each, not asked."""
+    cid = card.card_id
+    with st.expander(f"✅ {TIER_LABEL['sure_fit']} ({len(rows)}) — they count as accepted when you approve; "
+                     f"open to check or reject one", expanded=False):
+        for r in rows:
+            c1, c2 = st.columns([0.85, 0.15])
+            c1.markdown(f"**{r['act']} {r['article']}** — {r['agent'].get('reason', '')}")
+            if c2.button("Reject", key=f"grej-{cid}-{r['case_id']}", use_container_width=True):
+                if record(card, "case", case_id=r["case_id"], verdict="reject", reason_code="other",
+                          reason="overrode the agent's 'sure: fits'", extra_cases=[x for x, _ in merged.get(cid, [])]):
+                    st.rerun()
+        if st.button(f"Confirm all {len(rows)} as accepted", key=f"gacc-{cid}"):
+            for r in rows:
+                record(card, "case", case_id=r["case_id"], verdict="accept", via="group",
+                       reason="confirmed the agent's 'sure: fits' as a group")
+            st.rerun()
+
+
 def case_card(card, r: dict, expanded: bool, technical: bool = False) -> None:
     cid, case_id = card.card_id, r["case_id"]
-    with st.expander(r["header"], expanded=expanded):
+    tier_icon = {"unsure": "🤖❔ ", "sure_misfit": "🤖✗ ", "sure_fit": "🤖✓ "}.get(r["tier"], "")
+    with st.expander(tier_icon + r["header"], expanded=expanded):
         meta = [f"`{case_id}`"]
         if r["from_card"]:
             meta.append(f"merged in from {r['from_card']}")
@@ -306,8 +390,8 @@ def case_card(card, r: dict, expanded: bool, technical: bool = False) -> None:
             meta.append(f"flagged by: {r['flagged_by']}")
         meta.append(f"[EUR-Lex {r['act']}]({r['link']})")
         st.caption(" · ".join(meta))
-        if r["quote"]:
-            st.markdown(f"> {r['quote']}")
+        agent_line(r)
+        quote_in_article(r)
         if r["why"]:
             st.caption(f"Why it did not fit: {r['why']}")
         if r["lines"]:
@@ -331,22 +415,61 @@ def case_card(card, r: dict, expanded: bool, technical: bool = False) -> None:
             src = " (from the earlier partial approval)" if r["verdict_source"] == "approve_partial" else ""
             st.caption(f"Verdict: {VERDICT_ICON[r['verdict']]} {r['verdict']}{src}"
                        + (f" — {r['verdict_reason']}" if r["verdict_reason"] else ""))
-        c1, c2, c3, c4 = st.columns([0.46, 0.18, 0.18, 0.18])
-        why = c1.text_input("Reason (optional)", key=f"cr-{cid}-{case_id}", label_visibility="collapsed",
-                            placeholder="Reason (optional)")
+        # a rejection takes one of the fixed reasons (preselected from the agent when it says "does not fit")
+        pre = r["agent"].get("reason_code") if r["agent"] and not r["agent"].get("fits") else None
+        code = st.segmented_control("Reason if you reject", list(REJECT_REASONS), key=f"rc-{cid}-{case_id}",
+                                    format_func=REJECT_REASONS.get,
+                                    default=pre if pre in REJECT_REASONS else None)
+        why = ""
+        if code == "other":
+            why = st.text_input("Say why", key=f"cr-{cid}-{case_id}")
+        c2, c3, c4 = st.columns(3)
         extra = [x for x, _ in merged.get(cid, [])]
         if c2.button("Accept", key=f"acc-{cid}-{case_id}", use_container_width=True):
-            if record(card, "case", case_id=case_id, verdict="accept", reason=why, extra_cases=extra):
+            if record(card, "case", case_id=case_id, verdict="accept", extra_cases=extra):
                 st.rerun()
         if c3.button("Reject", key=f"rej-{cid}-{case_id}", use_container_width=True):
-            if record(card, "case", case_id=case_id, verdict="reject", reason=why, extra_cases=extra):
+            if record(card, "case", case_id=case_id, verdict="reject", reason=why, reason_code=code or "other",
+                      extra_cases=extra):
                 st.rerun()
         if r["verdict_source"] == "case" and c4.button("Clear", key=f"clr-{cid}-{case_id}", use_container_width=True):
             if record(card, "case", case_id=case_id, verdict="clear", extra_cases=extra):
                 st.rerun()
 
 
+def stats_screen() -> None:
+    st.subheader("How the review goes")
+    sp = review_speed(bundle.decisions())
+    st.markdown(f"**Your pace:** {sp['lines']} decisions logged; median "
+                + (f"{sp['median_s']:.0f} s" if sp["median_s"] is not None else "–")
+                + " between consecutive decisions of one sitting (breaks over 10 min left out).")
+    st.markdown(f"**Can the agent be trusted?** A group is collapsed or applied by default only when at least "
+                f"{TRUST_MIN_LABELS} of your verdicts back it and the agent agreed with ≥ {TRUST_MIN_RATE:.0%} of "
+                f"them. Trusted now: {', '.join(sorted(trusted)) or 'none'}.")
+    rows = []
+    for t, v in list(agr["tiers"].items()) + [("cards (approve / reject)", agr["cards"])]:
+        n = v["agree"] + v["disagree"]
+        rows.append({"agent group": TIER_LABEL.get(t, t), "your verdicts": n, "agent agreed": v["agree"],
+                     "rate": f"{v['agree'] / n:.0%}" if n else "–",
+                     "trusted": "yes" if t in trusted or (t.startswith("cards") and "cards" in trusted) else ""})
+    st.dataframe(rows, hide_index=True, use_container_width=True)
+    st.caption("Your verdicts = cases you judged one by one, cases you excluded, and the other cases of cards you "
+               "approved (weaker evidence: approved without a per-case look). One-click group confirmations do not "
+               "count.")
+    rej = rejections(bundle, states)
+    a, b, c = st.columns(3)
+    a.markdown("**Rejections by reason**")
+    a.dataframe([{"reason": REJECT_REASONS.get(k, k), "n": n} for k, n in rej["reason"].items()], hide_index=True)
+    b.markdown("**Rejections by category**")
+    b.dataframe([{"category": k, "n": n} for k, n in rej["category"].items()], hide_index=True)
+    c.markdown("**Detectors: how often their cases are kept**")
+    c.dataframe([{"detector": k, "kept": v["accept"], "rejected": v["reject"], "precision": v["precision"]}
+                 for k, v in rej["detector_precision"].items()], hide_index=True)
+
+
 if screen == "merge":
     merge_screen()
+elif screen == "stats":
+    stats_screen()
 else:
     review_screen()
