@@ -1,0 +1,235 @@
+<!doctype html>
+<!--
+  Swipe card for the review dashboard (T21). A Streamlit component without a build step: it speaks Streamlit's
+  component messages directly (componentReady, render, setFrameHeight, setComponentValue).
+  In:  args.card = {case_id, index, total, rule_name, act, article, heading, before, match, after, quote, link,
+                    agent: {fits, sure, reason, reason_code} | null, reasons: {code: label}, preselect,
+                    extracted: [{line, source}], gold: [line]}
+  Out: {action: "fit" | "misfit" | "undo" | "skip", case_id, reason_code, nonce}
+  Swipe right / → = fits; swipe left / ← = does not fit (with the chosen reason); U = undo; S = skip.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --ink: #1E2433; --muted: #6B7280; --line: #E6E8F0; --bg: #F6F7FB; --card: #FFFFFF;
+    --indigo: #4F46E5; --green: #16A34A; --red: #DC2626; --amber: #D97706;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: transparent; font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+               color: var(--ink); -webkit-font-smoothing: antialiased; }
+  .stage { position: relative; padding: 6px 4px 4px; user-select: none; }
+  .meta { display: flex; justify-content: space-between; align-items: center; margin: 0 6px 10px; font-size: 13px; color: var(--muted); }
+  .dots { display: flex; gap: 5px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+  .dot.done { background: var(--indigo); opacity: .45; } .dot.now { background: var(--indigo); }
+  .card { position: relative; background: var(--card); border-radius: 18px; padding: 22px 24px 18px;
+          box-shadow: 0 1px 2px rgba(16,24,40,.06), 0 10px 30px rgba(16,24,40,.08); border: 1px solid var(--line);
+          touch-action: pan-y; cursor: grab; transition: transform .25s ease, opacity .25s ease; will-change: transform; }
+  .card.dragging { transition: none; cursor: grabbing; }
+  .q { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  .q b { color: var(--ink); }
+  .where { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 3px 10px;
+          border-radius: 999px; background: #EEF0FF; color: var(--indigo); }
+  .chip a { color: inherit; text-decoration: none; }
+  .text { font-size: 15.5px; line-height: 1.6; max-height: 300px; overflow: auto; padding-right: 4px; white-space: pre-wrap; }
+  .text .ctx { color: #8A90A0; }
+  .text mark { background: #FFF3BF; color: var(--ink); padding: 1px 2px; border-radius: 4px; font-weight: 600; }
+  .agent { margin-top: 14px; display: flex; gap: 10px; align-items: flex-start; font-size: 13.5px; color: #374151;
+           background: #F8F9FC; border-radius: 12px; padding: 10px 12px; }
+  .agent .tag { flex: none; font-weight: 700; font-size: 12px; padding: 2px 8px; border-radius: 999px; color: #fff; }
+  .tag.fit { background: var(--green); } .tag.misfit { background: var(--red); } .tag.unsure { background: var(--amber); }
+  .why { margin-top: 14px; }
+  .why .lbl { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .reasons { display: flex; flex-wrap: wrap; gap: 6px; }
+  .reason { font: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line);
+            background: #fff; color: #374151; cursor: pointer; }
+  .reason.on { border-color: var(--red); color: var(--red); background: #FEF2F2; font-weight: 600; }
+  details { margin-top: 12px; font-size: 13px; color: #374151; }
+  summary { cursor: pointer; color: var(--indigo); font-weight: 600; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  details ul { margin: 8px 0 0; padding-left: 18px; } details li { margin: 4px 0; }
+  details .src { color: var(--muted); font-size: 12px; }
+  .stamp { position: absolute; top: 18px; padding: 4px 12px; border-radius: 8px; font-weight: 800; font-size: 18px;
+           letter-spacing: .06em; border: 3px solid; opacity: 0; pointer-events: none; }
+  .stamp.yes { right: 20px; color: var(--green); border-color: var(--green); transform: rotate(8deg); }
+  .stamp.no { left: 20px; color: var(--red); border-color: var(--red); transform: rotate(-8deg); }
+  .controls { display: flex; justify-content: center; align-items: center; gap: 26px; margin: 16px 0 4px; }
+  .btn { width: 62px; height: 62px; border-radius: 50%; border: none; font-size: 26px; cursor: pointer; color: #fff;
+         box-shadow: 0 6px 16px rgba(16,24,40,.15); transition: transform .12s ease; }
+  .btn:hover { transform: scale(1.06); } .btn:active { transform: scale(.96); }
+  .btn.no { background: var(--red); } .btn.yes { background: var(--green); }
+  .btn.small { width: 40px; height: 40px; font-size: 16px; background: #fff; color: var(--muted); border: 1px solid var(--line);
+               box-shadow: none; }
+  .hint { text-align: center; font-size: 12px; color: var(--muted); }
+  kbd { font: inherit; font-size: 11px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; background: #fff; }
+</style>
+</head>
+<body>
+<div class="stage" id="stage"></div>
+<script>
+(function () {
+  const send = (type, extra) => window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, extra || {}), "*");
+  // the content's own height, not the document's: the document is as tall as the frame, so measuring it and adding
+  // a margin would grow the frame on every report (and every resize would report again)
+  let lastH = 0;
+  const setHeight = () => {
+    const s = document.getElementById("stage");
+    const h = Math.ceil((s ? s.getBoundingClientRect().height : 0) + 12);
+    if (h > 0 && Math.abs(h - lastH) > 1) { lastH = h; send("streamlit:setFrameHeight", {height: h}); }
+  };
+  let card = null, reason = null, busy = false;
+
+  function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+  function emit(action) {
+    if (!card || busy) return;
+    busy = true;
+    send("streamlit:setComponentValue", {dataType: "json", value: {
+      action, case_id: card.case_id, reason_code: action === "misfit" ? (reason || "other") : "",
+      nonce: Date.now() + ":" + Math.random().toString(36).slice(2)}});
+  }
+
+  function fly(dir) {
+    const c = document.getElementById("card");
+    if (!c || busy) return;
+    c.style.transform = `translateX(${dir * 140}%) rotate(${dir * 18}deg)`;
+    c.style.opacity = "0";
+    setTimeout(() => emit(dir > 0 ? "fit" : "misfit"), 180);
+  }
+
+  function render(a) {
+    card = a.card; busy = false;
+    reason = card.preselect || null;
+    const stage = document.getElementById("stage");
+    stage.innerHTML = "";
+    const meta = el("div", "meta");
+    meta.appendChild(el("span", null, `Case ${card.index} of ${card.total}`));
+    const dots = el("div", "dots");
+    for (let i = 1; i <= Math.min(card.total, 24); i++) dots.appendChild(el("span", "dot" + (i < card.index ? " done" : i === card.index ? " now" : "")));
+    meta.appendChild(dots);
+    stage.appendChild(meta);
+
+    const c = el("div", "card"); c.id = "card";
+    c.appendChild(el("div", "stamp yes", "FITS"));
+    c.appendChild(el("div", "stamp no", "DOESN'T FIT"));
+    const q = el("div", "q"); q.append("Does this provision fit "); q.appendChild(el("b", null, card.rule_name)); q.append("?");
+    c.appendChild(q);
+    const where = el("div", "where");
+    const chip = el("span", "chip"); const link = el("a", null, `${card.act}${card.heading ? " · " + card.heading : card.article ? " · " + card.article : ""} ↗`);
+    link.href = card.link; link.target = "_blank"; link.rel = "noopener"; chip.appendChild(link); where.appendChild(chip);
+    c.appendChild(where);
+    const text = el("div", "text");
+    if (card.match) {
+      if (card.before) text.appendChild(el("span", "ctx", card.before));
+      text.appendChild(el("mark", null, card.match));
+      if (card.after) text.appendChild(el("span", "ctx", card.after));
+    } else { text.appendChild(el("mark", null, card.quote || "(no text)")); }
+    c.appendChild(text);
+
+    if (card.agent) {
+      const ag = el("div", "agent");
+      const sure = card.agent.sure === "high";
+      const cls = !sure ? "unsure" : card.agent.fits ? "fit" : "misfit";
+      ag.appendChild(el("span", "tag " + cls, (card.agent.fits ? "Agent: fits" : "Agent: doesn't fit") + (sure ? "" : " · unsure")));
+      ag.appendChild(el("span", null, card.agent.reason || ""));
+      c.appendChild(ag);
+    }
+
+    const why = el("div", "why"); why.appendChild(el("div", "lbl", "If it doesn't fit, why?"));
+    const rs = el("div", "reasons");
+    Object.entries(card.reasons || {}).forEach(([code, label]) => {
+      const b = el("button", "reason" + (code === reason ? " on" : ""), label);
+      b.type = "button";
+      b.addEventListener("pointerdown", (e) => e.stopPropagation());
+      b.addEventListener("click", (e) => { e.stopPropagation(); reason = code; rs.querySelectorAll(".reason").forEach(x => x.classList.remove("on")); b.classList.add("on"); });
+      rs.appendChild(b);
+    });
+    why.appendChild(rs); c.appendChild(why);
+
+    if ((card.extracted && card.extracted.length) || (card.gold && card.gold.length)) {
+      const d = el("details"); d.appendChild(el("summary", null, "Show context: what we extract today and the reference rule"));
+      d.addEventListener("pointerdown", (e) => e.stopPropagation());
+      d.addEventListener("toggle", setHeight);
+      if (card.extracted && card.extracted.length) {
+        d.appendChild(el("div", "src", "Extracted by our pipeline / agent today"));
+        const ul = el("ul"); card.extracted.forEach(x => { const li = el("li", null, x.line + " "); li.appendChild(el("span", "src", "· " + x.source)); ul.appendChild(li); }); d.appendChild(ul);
+      } else { d.appendChild(el("div", "src", "Our extractors produce no rule for this provision today.")); }
+      if (card.gold && card.gold.length) {
+        d.appendChild(el("div", "src", "Reference rule (hand-made)"));
+        const ul = el("ul"); card.gold.forEach(g => ul.appendChild(el("li", null, g))); d.appendChild(ul);
+      }
+      c.appendChild(d);
+    }
+    stage.appendChild(c);
+
+    const ctr = el("div", "controls");
+    const undo = el("button", "btn small", "↶"); undo.title = "Undo the last verdict (U)"; undo.onclick = () => emit("undo");
+    const no = el("button", "btn no", "✕"); no.title = "Doesn't fit (←)"; no.onclick = () => fly(-1);
+    const yes = el("button", "btn yes", "✓"); yes.title = "Fits (→)"; yes.onclick = () => fly(1);
+    const skip = el("button", "btn small", "⤼"); skip.title = "Skip for now (S)"; skip.onclick = () => emit("skip");
+    [undo, no, yes, skip].forEach(b => ctr.appendChild(b));
+    stage.appendChild(ctr);
+    const hint = el("div", "hint"); hint.innerHTML = "Drag the card, or press <kbd>←</kbd> doesn't fit · <kbd>→</kbd> fits · <kbd>U</kbd> undo · <kbd>S</kbd> skip";
+    stage.appendChild(hint);
+
+    // drag
+    let x0 = null, dx = 0;
+    const yesS = c.querySelector(".stamp.yes"), noS = c.querySelector(".stamp.no");
+    c.addEventListener("pointerdown", (e) => {
+      if (busy) return;
+      x0 = e.clientX; dx = 0; c.classList.add("dragging");
+      try { c.setPointerCapture(e.pointerId); } catch (err) { /* synthetic pointer: no capture needed */ }
+    });
+    c.addEventListener("pointermove", (e) => {
+      if (x0 === null) return;
+      dx = e.clientX - x0;
+      c.style.transform = `translateX(${dx}px) rotate(${dx / 22}deg)`;
+      yesS.style.opacity = Math.max(0, Math.min(1, dx / 120)); noS.style.opacity = Math.max(0, Math.min(1, -dx / 120));
+    });
+    const end = (e) => {
+      if (x0 === null) return;
+      if (e && typeof e.clientX === "number" && e.type === "pointerup") dx = e.clientX - x0;   // a fast flick may skip moves
+      c.classList.remove("dragging"); x0 = null;
+      if (Math.abs(dx) > 110) { fly(dx > 0 ? 1 : -1); }
+      else { c.style.transform = ""; yesS.style.opacity = 0; noS.style.opacity = 0; }
+    };
+    c.addEventListener("pointerup", end); c.addEventListener("pointercancel", end);
+    window.addEventListener("pointerup", end);              // released over the controls or outside the card
+    setHeight();
+    setTimeout(setHeight, 60);
+    setTimeout(setHeight, 400);
+  }
+
+  function onKey(e) {
+    const t = e.target && e.target.tagName;
+    if (t === "INPUT" || t === "TEXTAREA" || (e.target && e.target.isContentEditable)) return;
+    if (e.key === "ArrowRight") fly(1);
+    else if (e.key === "ArrowLeft") fly(-1);
+    else if (e.key === "u" || e.key === "U") emit("undo");
+    else if (e.key === "s" || e.key === "S") emit("skip");
+    else return;
+    e.preventDefault();
+  }
+  window.addEventListener("keydown", onKey);
+  // the app page is served from the same origin: listen there too, so the keys work without clicking the card
+  // first; one listener at a time (a re-rendered card replaces the previous card's listener)
+  try {
+    const p = window.parent;
+    if (p.__swipeKeys) p.document.removeEventListener("keydown", p.__swipeKeys);
+    p.__swipeKeys = onKey;
+    p.document.addEventListener("keydown", onKey);
+    window.addEventListener("unload", () => { if (p.__swipeKeys === onKey) { p.document.removeEventListener("keydown", onKey); p.__swipeKeys = null; } });
+  } catch (err) { /* another origin: keys work after clicking the card */ }
+  window.addEventListener("message", (ev) => {
+    const d = ev.data || {};
+    if (d.type === "streamlit:render") render(d.args || {});
+  });
+  if (window.ResizeObserver) new ResizeObserver(setHeight).observe(document.body);
+  send("streamlit:componentReady", {apiVersion: 1});
+})();
+</script>
+</body>
+</html>

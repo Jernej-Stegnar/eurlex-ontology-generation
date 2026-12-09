@@ -1,0 +1,17 @@
+# Review dashboard look (T21, 2026-12-09). Streamlit reads this file from the folder it is started in.
+[theme]
+base = "light"
+primaryColor = "#4F46E5"
+backgroundColor = "#F6F7FB"
+secondaryBackgroundColor = "#EEF0F6"
+textColor = "#1E2433"
+font = "sans serif"
+baseRadius = "0.75rem"
+borderColor = "#E6E8F0"
+showWidgetBorder = true
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

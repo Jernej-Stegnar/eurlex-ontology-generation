@@ -218,30 +218,52 @@ def _button(at, key):
     return next(b for b in at.button if b.key == key)
 
 
-def test_app_accept_reject_approve_history(tmp_path):
+def _keys(at):
+    return {b.key for b in at.button}
+
+
+def test_app_swipe_deck_flow_then_decide_the_rule(tmp_path):
+    """Review n cases → judge each (the buttons under the swipe card do what the card does) → decide the rule."""
     folder = _folder(tmp_path)
     at = _app(folder)
-    assert sum(e.label.startswith("⚪ ") for e in at.expander) == 2                # one unreviewed expander per case
-    assert any("Duty · Croatia · must" in m.value for m in at.markdown)         # readable line, not JSON
-    _button(at, "acc-S-validity-k1").click().run()
-    _button(at, "rej-S-validity-k2").click().run()
+    assert "Review 2 cases →" == _button(at, "start-S-validity").label
+    _button(at, "start-S-validity").click().run()
+    assert {"deck-yes-S-validity", "deck-no-S-validity", "deck-undo-S-validity"} <= _keys(at)
+    _button(at, "deck-yes-S-validity").click().run()                            # k1 fits
+    _button(at, "deck-no-S-validity").click().run()                             # k2 does not
     assert not at.exception
     lines = read(folder / "decisions.jsonl")
-    assert [(d["action"], d.get("case_id"), d.get("verdict")) for d in lines] == [("case", "k1", "accept"), ("case", "k2", "reject")]
-    assert _button(at, "approve-S-validity").label == "Approve without rejected"
-    assert any("Approve without the 1 rejected" in c.value for c in at.caption)
+    assert [(d["case_id"], d["verdict"], d["via"]) for d in lines] == [("k1", "accept", "click"), ("k2", "reject", "click")]
+    assert lines[1]["reason_code"] == "other"
+    assert "deck-yes-S-validity" not in _keys(at)                               # all judged: back to the summary
+    assert _button(at, "approve-S-validity").label == "Approve without the ones that don't fit"
     _button(at, "approve-S-validity").click().run()
     last = read(folder / "decisions.jsonl")[-1]
     assert last["action"] == "approve_partial" and last["cases_out"] == ["k2"] and last["cases_in"] == ["k1"]
-    at.sidebar.radio(key="view").set_value("decided").run()                     # approved: left the queue
+    at.sidebar.radio(key="view").set_value("decided").run()                     # approved: left the open rules
     assert any(e.label.startswith("History (3)") for e in at.expander)
 
 
-def test_app_default_view_hides_technical_details(tmp_path):
-    at = _app(_folder(tmp_path))
-    assert not any(m.value.startswith("**Mapping:") for m in at.markdown) and len(at.code) == 0
-    next(t for t in at.toggle if t.key == "tech-S-validity").set_value(True).run()
-    assert any(m.value.startswith("**Mapping:") for m in at.markdown) and len(at.code) >= 2   # shape + example
+def test_app_deck_undo_and_skip(tmp_path):
+    folder = _folder(tmp_path)
+    at = _app(folder)
+    _button(at, "start-S-validity").click().run()
+    _button(at, "deck-skip-S-validity").click().run()                           # k1 goes to the back
+    _button(at, "deck-yes-S-validity").click().run()                            # so this judges k2
+    assert read(folder / "decisions.jsonl")[-1]["case_id"] == "k2"
+    _button(at, "deck-undo-S-validity").click().run()
+    d = read(folder / "decisions.jsonl")[-1]
+    assert (d["case_id"], d["verdict"]) == ("k2", "clear")
+
+
+def test_app_list_view_and_readable_context(tmp_path):
+    folder = _folder(tmp_path)
+    at = _app(folder)
+    assert any(e.label == "All 2 cases" for e in at.expander)
+    assert any(m.value.startswith("<div class='rule'>") and "If you approve:" in m.value for m in at.markdown)
+    _button(at, "acc-S-validity-k1").click().run()
+    _button(at, "rej-S-validity-k2").click().run()
+    assert [d["verdict"] for d in read(folder / "decisions.jsonl")] == ["accept", "reject"]
 
 
 def test_app_edit_in_place_and_merge_screen(tmp_path):
@@ -252,7 +274,7 @@ def test_app_edit_in_place_and_merge_screen(tmp_path):
     _button(at, "save-S-validity").click().run()
     d = read(folder / "decisions.jsonl")[-1]
     assert d["action"] == "edit" and d["edits"] == {"name": "Validity of the act"}
-    at.sidebar.radio(key="screen").set_value("merge").run()
+    at.radio(key="screen").set_value("merge").run()
     assert not at.exception
     assert at.selectbox(key="merge_tgt_box").value == "S-validity"              # the gate's suggestion is preselected
     _button(at, "do_merge").click().run()
@@ -373,11 +395,10 @@ def test_app_with_agent_verdicts_and_stats_screen(tmp_path):
             "verdict": _agent(k1=(True, "high"), k2=(False, "medium"))}
     (folder / "triage.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
     at = _app(folder)
-    assert any(m.value.startswith("🤖 **Agent: does not fit** (not sure)") for m in at.markdown)
-    assert any(m.value.startswith("**If you approve:**") for m in at.markdown)
-    assert not any(e.label.startswith("✅ The agent is sure") for e in at.expander)    # not trusted: still asked
-    at.sidebar.radio(key="screen").set_value("stats").run()
-    assert not at.exception and any(m.value.startswith("**Can the agent be trusted?**") for m in at.markdown)
+    assert any("Agent would approve" in m.value and "If you approve:" in m.value for m in at.markdown)
+    assert _button(at, "start-S-validity").label == "Review 2 cases →"        # "sure it fits" not trusted: still asked
+    at.radio(key="screen").set_value("insights").run()
+    assert not at.exception and any(m.value == "#### Can the agent be trusted?" for m in at.markdown)
 
 
 # ------------------------------------------------------------------ rung 2: sample checks and the rework loop
@@ -418,13 +439,13 @@ def test_app_check_screen_writes_sample_verdicts(tmp_path):
             "verdict": _agent(k1=(False, "high"), k2=(True, "high"))}
     (folder / "triage.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
     at = _app(folder)
-    at.sidebar.radio(key="screen").set_value("check").run()
+    at.radio(key="screen").set_value("calibrate").run()
     _button(at, "chk_draw").click().run()
     assert not at.exception and (folder / "samples.jsonl").exists()
     _button(at, "chk-ok-k1").click().run()
     d = read(folder / "decisions.jsonl")[-1]
     assert (d["case_id"], d["verdict"], d["via"], d["reason_code"]) == ("k1", "reject", "sample", "fits_schema")
-    assert any("1 checked, 0 where the agent was wrong" in m.value for m in at.markdown)
+    assert any("So far 1 checked, 0 wrong" in c.value for c in at.caption)
 
 
 def test_rework_merges_or_redrafts_and_logs_every_paid_call(tmp_path, monkeypatch):
