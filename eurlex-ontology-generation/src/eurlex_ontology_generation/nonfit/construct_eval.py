@@ -93,8 +93,10 @@ def gold_facts(graph_path: str | Path | None) -> dict[str, dict]:
     return dict(out)
 
 
-def evaluate(run: str, gold_dir: str, graph: str | None = None, detector_log: str | None = None) -> dict:
-    df = load_run(run)
+def evaluate(run: str, gold_dir: str, graph: str | None = None, detector_log: str | None = None,
+             statements: list[str] | None = None) -> dict:
+    """``statements``: side tables of a statement step (nonfit/statements.py), merged into the run's statements."""
+    df = load_run(run) if statements is None else load_run(run, statements=statements)
     df = df[df.ontology.notna()]
     texts = {cid: norm(t) for cid, t in zip(df.chunk_id, df.text)}
     statements, rules_ext = [], []
@@ -184,9 +186,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gold", default="evaluation/gold")
     ap.add_argument("--gold-graph", default=None)
     ap.add_argument("--detector-log", default=None)
+    ap.add_argument("--statements", nargs="*", default=None, help="side tables (statements.jsonl) to merge in")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    res = evaluate(a.run, a.gold, a.gold_graph, a.detector_log)
+    res = evaluate(a.run, a.gold, a.gold_graph, a.detector_log, a.statements)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "constructs.json").write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")

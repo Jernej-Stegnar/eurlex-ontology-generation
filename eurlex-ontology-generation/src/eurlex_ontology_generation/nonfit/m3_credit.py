@@ -36,8 +36,9 @@ def _flags(s: str) -> set[str]:
     return {x.strip() for x in str(s or "").split(";") if x.strip()}
 
 
-def statements_of(run: str) -> list[dict]:
-    df = load_run(run)
+def statements_of(run: str, statements: list[str] | None = None) -> list[dict]:
+    """The run's eo_statements, plus a statement step's side table (nonfit/statements.py) when given."""
+    df = load_run(run) if statements is None else load_run(run, statements=statements)
     out = []
     for cid, celex, onto in zip(df.chunk_id, df.CELEX, df.ontology):
         for s in (onto or {}).get("eo_statements") or []:
@@ -97,15 +98,16 @@ def m3(gs: pd.DataFrame) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("runs", nargs="+", help="NAME=GOLD_STATUS_CSV=RUN_DIR")
+    ap.add_argument("runs", nargs="+", help="NAME=GOLD_STATUS_CSV=RUN_DIR[=STATEMENTS_JSONL[,STATEMENTS_JSONL]]")
     ap.add_argument("--gold-graph", default=None)
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
     facts = gold_facts(a.gold_graph)
     cols, credited = {}, []
     for spec in a.runs:
-        name, status, run = spec.split("=", 2)
-        gs = credit(pd.read_csv(status, dtype=str), statements_of(run), facts)
+        name, status, run, *side = spec.split("=", 3)
+        st = statements_of(run, side[0].split(",")) if side else statements_of(run)
+        gs = credit(pd.read_csv(status, dtype=str), st, facts)
         cols[name] = m3(gs)
         credited += [{"run": name, "gold_id": r.gold_id, "note": r.credit_note}
                      for r in gs.itertuples() if r.credit_note]

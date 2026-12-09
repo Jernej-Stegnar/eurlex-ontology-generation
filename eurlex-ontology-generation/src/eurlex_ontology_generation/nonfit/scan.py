@@ -42,8 +42,39 @@ def _chunk_no(cid: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def load_run(run: str) -> pd.DataFrame:
-    """One row per chunk: chunk_id, CELEX, text, ontology (dict or None)."""
+def load_run(run: str, statements=None, read_side_table: bool = True) -> pd.DataFrame:
+    """One row per chunk: chunk_id, CELEX, text, ontology (dict or None).
+
+    Statements of the T16 statement step (nonfit/statements.py) live in a side table, never in the run's tables:
+    ``<run>/statements.jsonl`` when it exists (``read_side_table``), plus any file(s) given in ``statements``. They
+    are appended to the chunk's ``eo_statements`` in memory; rules are not touched."""
+    df = _load_tables(run)
+    paths = [Path(run, "statements.jsonl")] if read_side_table else []
+    paths += [Path(p) for p in ([statements] if isinstance(statements, str | Path) else (statements or []))]
+    side = collections.defaultdict(list)
+    for p in dict.fromkeys(paths):
+        for s in read_statements(p):
+            side[s["chunk_id"]].append({k: v for k, v in s.items() if k not in ("chunk_id", "CELEX")})
+    if side:
+        def merged(cid, onto):
+            if cid not in side:
+                return onto
+            onto = dict(onto) if isinstance(onto, dict) else {}
+            onto["eo_statements"] = list(onto.get("eo_statements") or []) + side[cid]
+            return onto
+        df["ontology"] = [merged(c, o) for c, o in zip(df.chunk_id, df.ontology)]
+    return df
+
+
+def read_statements(path: str | Path) -> list[dict]:
+    """A statement step's side table (one JSON statement per line); [] when the file does not exist."""
+    p = Path(path)
+    if not p.exists():
+        return []
+    return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _load_tables(run: str) -> pd.DataFrame:
     cand = _load(run, "ontology_candidates")
     if cand.empty:
         raise FileNotFoundError(f"no ontology_candidates in {run}")
