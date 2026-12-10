@@ -389,21 +389,31 @@ def counts(bundle: Bundle) -> dict:
 
 
 # ------------------------------------------------------------------ measuring the review and the agent (T21 rung 1)
+OWN_VIA = ("click", "sample", "audit")               # case lines that are the reviewer's own verdict
+EXPLICIT = ("click", "sample", "audit", "excluded")  # label sources that count for trust (T25: no implicit accepts)
+
+
 def human_labels(bundle: Bundle, states: dict[str, CardState] | None = None) -> list[dict]:
     """The reviewer's own verdicts per case, strongest source first:
     - ``click``: a `case` line clicked on that case alone;
     - ``excluded``: a case left out by an approve_partial;
     - ``approved card``: a case of an approved card with neither (an implicit accept: weaker evidence).
-    Cases decided by one click on an agent-sure group are not labels (they would only repeat the agent)."""
+    Cases decided by one click on an agent-sure group, or accepted by a trusted score band, are not labels (they
+    would only repeat the agent or the band). ``sample`` and ``audit`` lines are the reviewer's own (T21, T25).
+    Cases merged in from other cards count too when the reviewer judged them on the target (``click`` etc.)."""
     states = states or bundle.states()
     out = []
     for c in bundle.cards:
         s = states.get(c.card_id)
         if s is None:
             continue
+        for cid, v in s.case_verdicts.items():
+            if cid not in c.case_ids and v.get("via", "click") in OWN_VIA and v.get("verdict") in ("accept", "reject"):
+                out.append({"card_id": c.card_id, "case_id": cid, "label": v["verdict"],
+                            "source": v.get("via", "click"), "reason_code": v.get("reason_code", "")})
         for cid in c.case_ids:
             v = s.case_verdicts.get(cid)
-            if v and v.get("via", "click") in ("click", "sample"):
+            if v and v.get("via", "click") in OWN_VIA:
                 out.append({"card_id": c.card_id, "case_id": cid, "label": v["verdict"],
                             "source": v.get("via", "click"), "reason_code": v.get("reason_code", "")})
             elif v:
@@ -420,7 +430,9 @@ def human_labels(bundle: Bundle, states: dict[str, CardState] | None = None) -> 
 def agreement(bundle: Bundle, states: dict[str, CardState] | None = None) -> dict:
     """The agent's verdicts against the reviewer's labels: counts per agent tier, and per card decision.
 
-    This is the outside judge of the tiers: a "sure" tier earns trust only by agreeing with the reviewer."""
+    This is the outside judge of the tiers: a "sure" tier earns trust only by agreeing with the reviewer.
+    Tier counts use explicit verdicts only (``EXPLICIT``; T25 set A); ``by_source`` also shows the implicit
+    accepts of approved cards, for comparison."""
     states = states or bundle.states()
     by_card = {c.card_id: c for c in bundle.cards}
     cells: dict[tuple[str, str], int] = {}
@@ -431,8 +443,9 @@ def agreement(bundle: Bundle, states: dict[str, CardState] | None = None) -> dic
             continue
         tier = case_tier(v)
         agent_says = "accept" if v.get("fits") else "reject"
-        cells[(tier, "agree" if agent_says == lab["label"] else "disagree")] = \
-            cells.get((tier, "agree" if agent_says == lab["label"] else "disagree"), 0) + 1
+        if lab["source"] in EXPLICIT:
+            cells[(tier, "agree" if agent_says == lab["label"] else "disagree")] = \
+                cells.get((tier, "agree" if agent_says == lab["label"] else "disagree"), 0) + 1
         src = sources.setdefault(lab["source"], {"agree": 0, "disagree": 0})
         src["agree" if agent_says == lab["label"] else "disagree"] += 1
     cards = {"agree": 0, "disagree": 0, "pairs": []}
@@ -448,19 +461,138 @@ def agreement(bundle: Bundle, states: dict[str, CardState] | None = None) -> dic
     return {"tiers": tiers, "by_source": sources, "cards": cards}
 
 
-TRUST_MIN_LABELS = 10       # a tier is trusted with at least this many of the reviewer's verdicts ...
-TRUST_MIN_RATE = 0.90       # ... of which the agent agreed with at least this share [both thresholds a guess]
+# T25 set A (Jernej 2026-12-10): a group is trusted when the one-sided 95% lower bound of its agreement with the
+# reviewer's explicit verdicts reaches 90%: 29 verdicts with 0 disagreements, 46 with 1, 61 with 2.
+# Replaces rung 1's "≥ 10 verdicts and ≥ 90% agreement", which 9 of 10 passed with a lower bound of 61%.
+TRUST_TARGET = 0.90
+TRUST_CONFIDENCE = 0.95
 
 
-def trusted_tiers(agr: dict, min_n: int = TRUST_MIN_LABELS, min_rate: float = TRUST_MIN_RATE) -> set[str]:
+def lower_bound(agree: int, n: int, confidence: float = TRUST_CONFIDENCE) -> float:
+    """One-sided Clopper-Pearson lower bound on the agreement rate (0 with no verdicts)."""
+    return 0.0 if n <= 0 else 1.0 - error_bound(n, n - agree, confidence)
+
+
+def is_trusted(agree: int, n: int, target: float = TRUST_TARGET) -> bool:
+    return n > 0 and lower_bound(agree, n) >= target
+
+
+def verdicts_needed(wrong: int = 0, target: float = TRUST_TARGET) -> int:
+    """Fewest verdicts with ``wrong`` disagreements whose lower bound reaches ``target`` (0 → 29 at 90%)."""
+    n = wrong + 1
+    while not is_trusted(n - wrong, n, target):
+        n += 1
+    return n
+
+
+def trusted_tiers(agr: dict, target: float = TRUST_TARGET) -> set[str]:
     """Tiers whose agent verdicts the reviewer has confirmed often enough to be collapsed (sure_fit) or
     applied by default (sure_misfit). "cards" is trusted on the same rule for card-level approve / reject."""
     out = set()
     for t, v in list(agr["tiers"].items()) + [("cards", agr["cards"])]:
         n = v["agree"] + v["disagree"]
-        if t != "unsure" and n >= min_n and v["agree"] / n >= min_rate:
+        if t != "unsure" and is_trusted(v["agree"], n, target):
             out.add(t)
     return out
+
+
+# ------------------------------------------------------------------ T25: score bands (metric set A)
+AUDIT_EVERY = 10            # 1 in 10 cases of a trusted band is held back and asked (audit)
+
+
+def is_audit(case_id: str) -> bool:
+    """Deterministic 1-in-``AUDIT_EVERY`` pick, by case id (same case, same answer on every load)."""
+    import hashlib
+    return int(hashlib.sha1(case_id.encode("utf-8")).hexdigest(), 16) % AUDIT_EVERY == 0
+
+
+def case_band(bundle: Bundle, card: Card, case_id: str, status: str, anchors: dict) -> dict:
+    """{band, score, gates} of a case on a card: band None when a gate fails (never auto-accepted)."""
+    from .confidence import gates, score
+    case = bundle.cases.get(case_id)
+    failed = gates(case, card, status)
+    if failed:
+        return {"band": None, "score": None, "gates": failed}
+    sc = score(case, anchors)
+    return {"band": sc["band"], "score": sc, "gates": []}
+
+
+def band_agreement(bundle: Bundle, anchors: dict, states: dict[str, CardState] | None = None) -> dict:
+    """Explicit verdicts per score band: agree = the reviewer accepted (a band says "fits"), with a per-category
+    split for the audit. Bands come from the case's own score, whatever card it is judged on."""
+    states = states or bundle.states()
+    by_card = {c.card_id: c for c in bundle.cards}
+    out: dict[str, dict] = {}
+    for lab in human_labels(bundle, states):
+        if lab["source"] not in EXPLICIT:
+            continue
+        card = by_card[lab["card_id"]]
+        b = case_band(bundle, card, lab["case_id"], "proposed", anchors)["band"]   # status gate is about acting now
+        if b is None:
+            continue
+        cell = out.setdefault(b, {"agree": 0, "disagree": 0, "by_category": {}})
+        key = "agree" if lab["label"] == "accept" else "disagree"
+        cell[key] += 1
+        cat = cell["by_category"].setdefault(card.category, {"agree": 0, "disagree": 0})
+        cat[key] += 1
+    return out
+
+
+def trusted_bands(band_agr: dict, target: float = TRUST_TARGET) -> set[str]:
+    return {b for b, v in band_agr.items() if is_trusted(v["agree"], v["agree"] + v["disagree"], target)}
+
+
+def _band_cases(bundle: Bundle, states: dict[str, CardState], anchors: dict) -> list[tuple[str, str, str]]:
+    """(card_id, case_id, band) of every unreviewed, gated-in case a band could act on: own cases of open cards,
+    and cases merged into open or approved cards (those count only with an accept on the target)."""
+    merged = bundle.merged(states)
+    out = []
+    for c in bundle.cards:
+        s = states.get(c.card_id)
+        if s is None or s.status not in ("proposed", "approved"):
+            continue
+        own = list(c.case_ids) if s.status == "proposed" else []
+        for cid in own + [x for x, _ in merged.get(c.card_id, [])]:
+            if cid in s.case_verdicts or cid in s.cases_out:
+                continue
+            b = case_band(bundle, c, cid, s.status, anchors)["band"]
+            if b is not None:
+                out.append((c.card_id, cid, b))
+    return out
+
+
+def band_pool(bundle: Bundle, band: str, anchors: dict, states: dict[str, CardState] | None = None) -> list[tuple[str, str]]:
+    """(card_id, case_id) of the cases in ``band`` with no verdict yet: what a band sample is drawn from."""
+    states = states or bundle.states()
+    return [(cid_, k) for cid_, k, b in _band_cases(bundle, states, anchors) if b == band]
+
+
+def auto_candidates(bundle: Bundle, anchors: dict, trusted: set[str],
+                    states: dict[str, CardState] | None = None) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """(to auto-accept, to audit): cases of trusted bands, split by the 1-in-10 audit pick."""
+    states = states or bundle.states()
+    cands = [x for x in _band_cases(bundle, states, anchors) if x[2] in trusted]
+    return [x for x in cands if not is_audit(x[1])], [x for x in cands if is_audit(x[1])]
+
+
+def band_sample_result(sample: list[tuple[str, str]], states: dict[str, CardState]) -> dict:
+    """A band sample: checked so far, how many the reviewer rejected (the band said "fits"), and the lower bound."""
+    checked = rejected = 0
+    for card_id, cid in sample:
+        v = states[card_id].case_verdicts.get(cid)
+        if not v or v.get("via") != "sample":
+            continue
+        checked += 1
+        rejected += v["verdict"] == "reject"
+    return {"size": len(sample), "checked": checked, "wrong": rejected,
+            "lower": lower_bound(checked - rejected, checked) if checked else None}
+
+
+def auto_accepted(bundle: Bundle, states: dict[str, CardState] | None = None) -> list[tuple[str, str, str]]:
+    """(card_id, case_id, band) whose current verdict is an auto-acceptance: what "undo" clears."""
+    states = states or bundle.states()
+    return [(cid_, k, v.get("band", "")) for cid_, s in states.items() for k, v in s.case_verdicts.items()
+            if v.get("via") == "auto"]
 
 
 def rejections(bundle: Bundle, states: dict[str, CardState] | None = None) -> dict:

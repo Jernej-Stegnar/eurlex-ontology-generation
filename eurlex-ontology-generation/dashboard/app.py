@@ -8,11 +8,14 @@ folder; every click appends one line to decisions.jsonl there (append-only; a ca
 Four screens (top navigation):
 - Review: pick a rule; swipe through the cases you still have to judge (right = fits, left = doesn't fit); then
   decide the rule on its summary. Cases the agent is sure fit, in a group your verdicts have confirmed, are
-  pre-accepted and not asked (review.trusted_tiers).
+  pre-accepted and not asked (review.trusted_tiers). Each case shows its score (T25: how many independent signals
+  agree, nonfit/confidence.py); low-score cases come first. Cases of a trusted score band are accepted
+  automatically (`auto` lines), 1 in 10 still asked as an audit; the sidebar undoes and pauses this.
 - Merge: fold a rule into another; candidates ranked by three criteria; the cases that move are listed.
-- Calibrate: judge a random sample of one agent group with the same swipe card; gives an error bound.
-- Insights: your pace, how far the agent can be trusted, rejection reasons, detector precision.
-Layout and look: results/research/t21-ui-polish-plan-2026-12-09.md.
+- Calibrate: judge a random sample of one agent group or score band with the same swipe card.
+- Insights: your pace, how far the agent and each score band can be trusted, rejection reasons, detector precision.
+Trust (T25 set A): the 95% lower bound of agreement with your explicit verdicts ≥ 90% (29 verdicts, none against).
+Layout and look: results/research/t21-ui-polish-plan-2026-12-09.md; T25: Claude/results/research/t25-set-a-build-plan-2026-12-10.md.
 """
 from __future__ import annotations
 
@@ -34,10 +37,12 @@ from eurlex_ontology_generation.nonfit.context import article_context  # noqa: E
 from eurlex_ontology_generation.nonfit.decisions import (  # noqa: E402
     REJECT_REASONS, DecisionError, append, make_decision)
 from eurlex_ontology_generation.nonfit.impact import effect  # noqa: E402
+from eurlex_ontology_generation.nonfit.confidence import family_line, load_anchors  # noqa: E402
 from eurlex_ontology_generation.nonfit.review import (  # noqa: E402
-    MAPPING_LABEL, TIER_LABEL, TRUST_MIN_LABELS, TRUST_MIN_RATE, VERDICT_ICON, agent_cases, agreement, card_tier,
-    case_rows, counts, decision_summary, draw_sample, duplicate_check, load_bundle, merge_candidates, merge_effect,
-    queue, rejections, review_speed, sample_pool, sample_result, trusted_tiers)
+    AUDIT_EVERY, MAPPING_LABEL, TIER_LABEL, TRUST_CONFIDENCE, TRUST_TARGET, VERDICT_ICON, agent_cases, agreement,
+    auto_accepted, auto_candidates, band_agreement, band_pool, band_sample_result, card_tier, case_band, case_rows,
+    counts, decision_summary, draw_sample, duplicate_check, load_bundle, lower_bound, merge_candidates, merge_effect,
+    queue, rejections, review_speed, sample_pool, sample_result, trusted_bands, trusted_tiers, verdicts_needed)
 
 CATEGORIES = ["exception", "nested_condition", "sanction", "amendment", "validity", "other"]
 CATEGORY_LABEL = {"exception": "Exception", "nested_condition": "Nested condition", "sanction": "Sanction",
@@ -119,9 +124,36 @@ merged = bundle.merged(states)
 known = {c.card_id for c in bundle.cards}
 agr = agreement(bundle, states)
 trusted = trusted_tiers(agr)
-catalog = build_catalog(bundle.cards, bundle.decisions(), bundle.cases)
 _swipe = components.declare_component("swipe_card", path=str(Path(__file__).resolve().parent / "components" / "swipe_card"))
 SAMPLES = folder / "samples.jsonl"       # one line per drawn sample (tier, seed, case ids): what a bulk step relied on
+AUTO_OFF = folder / "auto_off"           # T25: present = auto-acceptance paused (undo creates it, resume removes it)
+NEED = verdicts_needed(0)                # explicit verdicts a group needs, with no disagreement, to be trusted
+
+# T25 metric set A: score bands earn trust from explicit verdicts; a trusted band's unreviewed, gated-in cases are
+# accepted with an `auto` line, except 1 in AUDIT_EVERY, which are asked (audit).
+anchors = load_anchors(folder)
+band_agr = band_agreement(bundle, anchors, states)
+trusted_b = trusted_bands(band_agr)
+auto_now, audit_now = auto_candidates(bundle, anchors, trusted_b, states)
+if auto_now and not AUTO_OFF.exists():
+    by_id = {c.card_id: c for c in bundle.cards}
+    for card_id, case_id, band in auto_now:
+        v = band_agr[band]
+        lb = lower_bound(v["agree"], v["agree"] + v["disagree"])
+        try:
+            append(bundle.decisions_path, make_decision(
+                by_id[card_id], "case", who="auto", version=states[card_id].version, known_cards=known, case_id=case_id,
+                verdict="accept", via="auto", band=band, extra_cases=[x for x, _ in merged.get(card_id, [])],
+                reason=f"score band {band} trusted: {v['agree']}/{v['agree'] + v['disagree']} of your verdicts accepted, "
+                       f"lower bound {lb:.0%} ({TRUST_CONFIDENCE:.0%})"))
+        except DecisionError:
+            continue
+    st.session_state["auto_written"] = st.session_state.get("auto_written", 0) + len(auto_now)
+    states = bundle.states()
+    merged = bundle.merged(states)
+    auto_now, audit_now = auto_candidates(bundle, anchors, trusted_b, states)
+audit_ids = {k for _, k, _ in audit_now}
+catalog = build_catalog(bundle.cards, bundle.decisions(), bundle.cases)
 
 
 # ------------------------------------------------------------------ small helpers
@@ -161,9 +193,19 @@ def record(card, action: str, **kw) -> bool:
 def judge_lists(card) -> tuple[list[dict], list[dict], list[dict]]:
     """(all rows, rows still to judge, rows pre-accepted by a trusted agent group)."""
     rows = case_rows(bundle, card, states[card.card_id], merged.get(card.card_id, []), bundle.agent(card))
+    for r in rows:                                   # T25: score, band and gates of each case on this card
+        cb = case_band(bundle, card, r["case_id"], states[card.card_id].status, anchors)
+        r["band"], r["score"] = cb["band"], cb["score"]
+        r["score_line"] = family_line(cb["score"]) if cb["score"] else "no score: " + "; ".join(cb["gates"])
+        r["audit"] = r["case_id"] in audit_ids
     pre = [r for r in rows if r["verdict"] is None and r["tier"] == "sure_fit" and "sure_fit" in trusted]
     todo = [r for r in rows if r["verdict"] is None and r not in pre]
+    todo.sort(key=lambda r: r["score"]["score"] if r["score"] else -1)       # uncertain (low score) cases first
     return rows, todo, pre
+
+
+def via_of(r: dict) -> str:
+    return "audit" if r.get("audit") else "click"
 
 
 def card_payload(card, r: dict, index: int, total: int) -> dict:
@@ -227,6 +269,22 @@ with st.sidebar:
     c = counts(bundle)
     st.markdown(f"<div class='muted'>{c.get('proposed', 0)} open · {c.get('approved', 0)} approved · "
                 f"{c.get('rejected', 0)} rejected · {c['cards']} rules in all</div>", unsafe_allow_html=True)
+    n_auto = len(auto_accepted(bundle, states))
+    if n_auto or AUTO_OFF.exists():
+        st.markdown(f"**Accepted automatically: {n_auto}**" + (" · paused" if AUTO_OFF.exists() else ""))
+        if n_auto and st.button("Undo automatic acceptances", key="auto_undo", use_container_width=True,
+                                help="Clears every automatic acceptance and pauses auto-acceptance."):
+            AUTO_OFF.touch()
+            by_id = {c.card_id: c for c in bundle.cards}
+            for card_id, case_id, _ in auto_accepted(bundle, states):
+                append(bundle.decisions_path, make_decision(
+                    by_id[card_id], "case", who=st.session_state.get("who", "") or "reviewer", known_cards=known,
+                    version=states[card_id].version, case_id=case_id, verdict="clear",
+                    extra_cases=[x for x, _ in merged.get(card_id, [])], reason="undo automatic acceptance"))
+            st.rerun()
+        if AUTO_OFF.exists() and st.button("Resume auto-acceptance", key="auto_resume", use_container_width=True):
+            AUTO_OFF.unlink()
+            st.rerun()
     with st.expander("About this data"):
         st.caption(f"Folder: {folder}")
         st.caption(f"Decisions log: {bundle.decisions_path.name} ({len(bundle.decisions())} lines)")
@@ -368,16 +426,18 @@ def rule_panel(card) -> None:
         r = queue_now[0]
         value = _swipe(card=card_payload(card, r, judged_total - len(todo) + 1, judged_total), key=f"deck-{cid}",
                        default=None)
-        if apply_deck_action(card, value):
+        if apply_deck_action(card, value, via=via_of(r)):
             st.rerun()
+        st.caption(("🔎 Audit: a case of a trusted score band, asked to keep the band honest · " if r["audit"] else "")
+                   + r["score_line"])
         s1, s2 = st.columns([0.7, 0.3], vertical_alignment="center")
         with s1.expander("Plain buttons (if the card does not respond)"):
             b0, b1, b2, b3 = st.columns(4)
             if b0.button("✕ Doesn't fit", key=f"deck-no-{cid}", use_container_width=True):
-                if deck_act(card, "misfit", r["case_id"], (r["agent"] or {}).get("reason_code") or "other"):
+                if deck_act(card, "misfit", r["case_id"], (r["agent"] or {}).get("reason_code") or "other", via=via_of(r)):
                     st.rerun()
             if b1.button("✓ Fits", key=f"deck-yes-{cid}", use_container_width=True):
-                if deck_act(card, "fit", r["case_id"]):
+                if deck_act(card, "fit", r["case_id"], via=via_of(r)):
                     st.rerun()
             if b2.button("Skip", key=f"deck-skip-{cid}", use_container_width=True):
                 deck_act(card, "skip", r["case_id"])
@@ -445,18 +505,23 @@ def all_cases(card, rows: list[dict], pre: list[dict]) -> None:
     cid = card.card_id
     with st.expander(f"All {len(rows)} cases", expanded=False):
         for r in rows:
-            mark = VERDICT_ICON[r["verdict"]] if r not in pre else "☑️"
+            auto = r["verdict_source"] == "case" and states[cid].case_verdicts.get(r["case_id"], {}).get("via") == "auto"
+            mark = "🤖" if auto else (VERDICT_ICON[r["verdict"]] if r not in pre else "☑️")
             c1, c2, c3 = st.columns([0.7, 0.15, 0.15], vertical_alignment="center")
             c1.markdown(f"{mark} **{esc((r['act'] + ' ' + r['article']).strip())}** — {esc(r['quote'][:140])}"
-                        + ("…" if len(r["quote"]) > 140 else ""))
+                        + ("…" if len(r["quote"]) > 140 else "") + f"  \n<span class='muted'>{esc(r['score_line'])}</span>",
+                        unsafe_allow_html=True)
             if c2.button("Fits", key=f"acc-{cid}-{r['case_id']}", use_container_width=True):
-                if deck_act(card, "fit", r["case_id"]):
+                if deck_act(card, "fit", r["case_id"], via=via_of(r)):
                     st.rerun()
             if c3.button("Doesn't fit", key=f"rej-{cid}-{r['case_id']}", use_container_width=True):
-                if deck_act(card, "misfit", r["case_id"], (r["agent"] or {}).get("reason_code") or "other"):
+                if deck_act(card, "misfit", r["case_id"], (r["agent"] or {}).get("reason_code") or "other", via=via_of(r)):
                     st.rerun()
         if pre:
             st.caption("☑️ = pre-accepted: the agent is sure these fit, in a group your own verdicts have confirmed.")
+        if any(r["verdict_source"] == "case" and states[cid].case_verdicts.get(r["case_id"], {}).get("via") == "auto"
+               for r in rows):
+            st.caption("🤖 = accepted automatically: its score band earned trust from your verdicts (Insights).")
     s = states[cid]
     if s.history:
         with st.expander(f"History ({len(s.history)})"):
@@ -542,8 +607,12 @@ def calibrate_screen() -> None:
     st.markdown("<div class='rule'><h2>Calibrate the agent</h2><p class='def'>Judge a random sample of the cases the "
                 "agent is sure about. If it is right every time, you can apply its verdict to the rest of that group "
                 "in one click, with a stated error bound.</p></div>", unsafe_allow_html=True)
-    tier = st.radio("Agent group", ["sure_misfit", "sure_fit"], key="chk_tier", horizontal=True,
-                    format_func={"sure_misfit": "Agent sure: doesn't fit", "sure_fit": "Agent sure: fits"}.get)
+    tier = st.radio("Group", ["sure_misfit", "sure_fit"] + [f"band:{b}" for b in ("s2", "s1", "s0")], key="chk_tier", horizontal=True,
+                    format_func=lambda t: {"sure_misfit": "Agent sure: doesn't fit", "sure_fit": "Agent sure: fits"}.get(
+                        t, f"Score band {t[6:]}"))
+    if tier.startswith("band:"):
+        band_calibration(tier)
+        return
     pool = sample_pool(bundle, tier, states)
     open_rest = sample_pool(bundle, tier, states, open_only=True)
     st.caption(f"{len(pool)} cases in this group have no verdict of yours ({len(open_rest)} on open rules).")
@@ -588,7 +657,8 @@ def calibrate_screen() -> None:
             if deck_act(card, "misfit" if fits else "fit", case_id, "other", via="sample"):
                 st.rerun()
         return
-    if res["wrong"] == 0 and res["checked"] >= TRUST_MIN_LABELS and open_rest:
+    lb = 1 - res["bound"] if res["checked"] else 0.0
+    if lb >= TRUST_TARGET and open_rest:
         verdict = "accept" if tier == "sure_fit" else "reject"
         if st.button(f"Apply the agent's verdict ({'fits' if verdict == 'accept' else "doesn't fit"}) to the "
                      f"{len(open_rest)} remaining cases on open rules", type="primary", key="chk_apply"):
@@ -601,12 +671,62 @@ def calibrate_screen() -> None:
                        reason=f"agent group applied after a sample of {res['checked']} with 0 errors "
                               f"(error below {res['bound']:.0%}, 95%)")
             st.rerun()
-    elif res["wrong"]:
-        st.warning(f"The agent was wrong {res['wrong']} time(s): its verdicts in this group stay suggestions.")
-    elif res["checked"] < TRUST_MIN_LABELS:
-        st.info(f"At least {TRUST_MIN_LABELS} checks are needed before the group can be applied.")
+    elif lb < TRUST_TARGET:
+        st.info(f"The group can be applied when the agent's accuracy is at least {TRUST_TARGET:.0%} at "
+                f"{TRUST_CONFIDENCE:.0%} confidence: {verdicts_needed(res['wrong'])} checks with {res['wrong']} wrong "
+                f"(now {res['checked']}).")
     else:
         st.success("Sample done; no open cases left in this group.")
+
+
+def band_calibration(tier: str) -> None:
+    """Judge a random sample of one score band. Your verdicts count for the band's trust (Insights); once its lower
+    bound reaches the target, the band's other cases are accepted automatically (1 in 10 still asked)."""
+    band = tier[5:]
+    pool = band_pool(bundle, band, anchors, states)
+    v = band_agr.get(band, {"agree": 0, "disagree": 0})
+    n = v["agree"] + v["disagree"]
+    st.caption(f"{len(pool)} cases in band {band} have no verdict of yours. Your verdicts on this band so far: {n} "
+               f"({v['disagree']} rejected); trusted at {verdicts_needed(v['disagree'])} with that many rejections"
+               + (" — trusted now." if band in trusted_b else "."))
+    cur = last_sample(tier)
+    c1, c2 = st.columns([0.3, 0.7], vertical_alignment="bottom")
+    k = c1.number_input("Sample size", min_value=1, max_value=max(1, len(pool)), value=min(NEED, max(1, len(pool))),
+                        key="band_n")
+    if c2.button("Draw a new sample", key="band_draw", disabled=not pool):
+        seed = int(dt.datetime.now().timestamp())
+        ids = draw_sample(pool, int(k), seed)
+        with SAMPLES.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                                 "who": st.session_state.get("who", ""), "tier": tier, "seed": seed,
+                                 "pool": len(pool), "cases": ids}) + "\n")
+        st.rerun()
+    if not cur:
+        st.info("Draw a sample to start.")
+        return
+    sample = [tuple(x) for x in cur["cases"]]
+    res = band_sample_result(sample, states)
+    st.markdown(f"<div class='strip'><span class='todo'>{res['size'] - res['checked']} left</span>"
+                f"<span class='fit'>{res['checked'] - res['wrong']} fit</span>"
+                f"<span class='misfit'>{res['wrong']} don't fit</span></div>", unsafe_allow_html=True)
+    todo = [(c_, k_) for c_, k_ in sample if k_ not in states[c_].case_verdicts]
+    if not todo:
+        st.success("Sample done.")
+        return
+    card_id, case_id = todo[0]
+    card = bundle.card(card_id)
+    r = next(x for x in judge_lists(card)[0] if x["case_id"] == case_id)
+    value = _swipe(card=card_payload(card, r, res["checked"] + 1, res["size"]), key="band-calib", default=None)
+    if apply_deck_action(card, value, via="sample"):
+        st.rerun()
+    st.caption(r["score_line"])
+    b1, b2 = st.columns(2)
+    if b1.button("✓ Fits", type="primary", use_container_width=True, key=f"bchk-ok-{case_id}"):
+        if deck_act(card, "fit", case_id, via="sample"):
+            st.rerun()
+    if b2.button("✕ Doesn't fit", use_container_width=True, key=f"bchk-no-{case_id}"):
+        if deck_act(card, "misfit", case_id, (r["agent"] or {}).get("reason_code") or "other", via="sample"):
+            st.rerun()
 
 
 # ------------------------------------------------------------------ Insights
@@ -621,16 +741,41 @@ def insights_screen() -> None:
         col.markdown(f"<div class='tile'><div class='n'>{esc(n)}</div><div class='l'>{esc(label)}</div></div>",
                      unsafe_allow_html=True)
     st.markdown("#### Can the agent be trusted?")
-    st.caption(f"A group is pre-accepted or applied by default only when at least {TRUST_MIN_LABELS} of your verdicts "
-               f"back it and the agent agreed with ≥ {TRUST_MIN_RATE:.0%} of them. Trusted now: "
+    st.caption(f"A group acts on its own only when, at {TRUST_CONFIDENCE:.0%} confidence, it agrees with at least "
+               f"{TRUST_TARGET:.0%} of your explicit verdicts (clicks, sample checks, audits, exclusions; not the "
+               f"unreviewed cases of approved rules): {NEED} verdicts with none against it, "
+               f"{verdicts_needed(1)} with one. Trusted now: "
                + (", ".join(TIER_LABEL.get(t, t) for t in sorted(trusted)) or "none") + ".")
     rows = []
     for t, v in list(agr["tiers"].items()) + [("cards", agr["cards"])]:
         n = v["agree"] + v["disagree"]
         rows.append({"agent group": TIER_LABEL.get(t, "Whole rules (approve / reject)"), "your verdicts": n,
                      "agent agreed": v["agree"], "rate": f"{v['agree'] / n:.0%}" if n else "–",
+                     "lower bound": f"{lower_bound(v['agree'], n):.0%}" if n else "–",
                      "trusted": "yes" if t in trusted else ""})
     st.dataframe(rows, hide_index=True, use_container_width=True)
+    st.markdown("#### Score bands (automatic acceptance)")
+    st.caption("A case's score counts the independent signals that agree it is a real case of its category: two or "
+               "more automatic detectors, and, for validity and amendment, an EU Publications Office (Cellar) fact tied "
+               "to the same sentence. The agent's own opinion is shown but not scored. A trusted band's cases are "
+               f"accepted automatically; 1 in {AUDIT_EVERY} is still asked (audit).")
+    autos = auto_accepted(bundle, states)
+    pace = sp["median_s"] or 0
+    band_rows = []
+    for b in ("s0", "s1", "s2"):
+        v = band_agr.get(b, {"agree": 0, "disagree": 0, "by_category": {}})
+        n = v["agree"] + v["disagree"]
+        n_auto = sum(1 for x in autos if x[2] == b)
+        status = "trusted" if b in trusted_b else ("lost" if n_auto else "learning")
+        band_rows.append({"band": b, "open cases": len(band_pool(bundle, b, anchors, states)), "your verdicts": n,
+                          "accepted": v["agree"], "lower bound": f"{lower_bound(v['agree'], n):.0%}" if n else "–",
+                          "status": status, "auto-accepted": n_auto,
+                          "rejected": v["disagree"], "minutes saved": round(n_auto * pace / 60, 1)})
+    st.dataframe(band_rows, hide_index=True, use_container_width=True)
+    with st.expander("Band verdicts by category"):
+        st.dataframe([{"band": b, "category": CATEGORY_LABEL.get(cat, cat), **cv}
+                      for b, v in sorted(band_agr.items()) for cat, cv in sorted(v["by_category"].items())],
+                     hide_index=True, use_container_width=True)
     rej = rejections(bundle, states)
     a, b, c3 = st.columns(3)
     a.markdown("#### Why cases are rejected")

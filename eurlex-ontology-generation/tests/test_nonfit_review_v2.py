@@ -340,9 +340,11 @@ def test_tiers_and_trust_gate_what_the_agent_may_decide():
     assert trusted_summary["cases_out"] == ["k2"] and trusted_summary["agent_rejected"] == 1
     agr = {"tiers": {"sure_fit": {"agree": 24, "disagree": 1}, "sure_misfit": {"agree": 0, "disagree": 6},
                      "unsure": {"agree": 3, "disagree": 2}}, "cards": {"agree": 8, "disagree": 5}}
-    assert trusted_tiers(agr) == {"sure_fit"}                                         # the live backtest's numbers
-    agr["tiers"]["sure_fit"] = {"agree": 8, "disagree": 0}
-    assert trusted_tiers(agr) == set()                                                # too few verdicts yet
+    assert trusted_tiers(agr) == set()              # the rung 1 backtest's 24/25: lower bound 82% < 90% (T25 rule)
+    agr["tiers"]["sure_fit"] = {"agree": 29, "disagree": 0}
+    assert trusted_tiers(agr) == {"sure_fit"}                                         # 29 / 0 reaches 90%
+    agr["tiers"]["sure_fit"] = {"agree": 28, "disagree": 0}
+    assert trusted_tiers(agr) == set()                                                # one short
 
 
 def test_agreement_counts_only_real_verdicts(tmp_path):
@@ -357,6 +359,7 @@ def test_agreement_counts_only_real_verdicts(tmp_path):
     append(b.decisions_path, make_decision(card, "approve_partial", who="J", cases_out=["k2"]))
     a = agreement(b)
     assert a["tiers"]["sure_fit"] == {"agree": 1, "disagree": 0}                      # k3 (group click) left out
+    assert a["by_source"]["click"] == {"agree": 1, "disagree": 0}
     assert a["tiers"]["sure_misfit"] == {"agree": 1, "disagree": 0}                   # k2 excluded = agent right
     assert a["cards"]["agree"] == 1
     b.triage[card.card_id]["key"] = "stale"                                           # card changed: verdict void
