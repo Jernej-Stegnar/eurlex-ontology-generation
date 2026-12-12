@@ -22,7 +22,8 @@ import argparse
 import re
 from pathlib import Path
 
-STEPS = ["ontology_generation", "ontology_review", "ontology_revision"]
+# postpass: the verify + repair post-step of scripts/run_sample.sh (conf/base/parameters_postpass.yml)
+STEPS = ["ontology_generation", "ontology_review", "ontology_revision", "postpass"]
 
 BACKENDS = """
   deepseek:

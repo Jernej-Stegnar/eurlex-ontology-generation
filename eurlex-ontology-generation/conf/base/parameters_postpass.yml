@@ -1,0 +1,20 @@
+# Post-step of a sample run (scripts/run_sample.sh): after the last revision round, or the
+# agent's final submit, and before the merge. Not a Kedro node: it runs once over the finished
+# chunk tables (python -m eurlex_ontology_generation.postpass.wired).
+#
+# repair: a verify pass reads every rule back against its chunk and lists the conditions,
+# dates and target qualifiers the chunk attaches to the rule and the rule leaves out; a repair
+# pass adds them as structured constraints (postpass/verify_rules.py, repair_rules.py). No rule
+# is added, dropped or reordered, so rule ids hold. The repaired ontology replaces the chunk's
+# final ontology in data/04_feature; the reports and the ontologies as they were go to
+# <run folder>/postpass/.
+# Measured with Claude as the verifier (2026-12-03): rules found complete 53.6 -> 58.3% on 12
+# acts and 48.8 -> 54.1% on 11 other acts, for about 5% of a run's cost. Not measured with a
+# small local model: set repair to false for such runs.
+postpass:
+  repair: true
+
+  model: gemma3:4b
+
+  # Backend profile from conf/base/globals.yml, as for the other steps.
+  llm_backend: ${globals:llm_backends.local}

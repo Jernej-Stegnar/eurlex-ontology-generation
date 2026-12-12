@@ -110,6 +110,14 @@ fi
     || echo "[$(date -Is)] act $celex: runner exit $? (see logs/batches)"
 done
 
+# Post-step: verify + repair of omitted conditions on each chunk's final ontology, in place, so the
+# merge and the archive below get the repaired rules. Switch: postpass.repair in the env's
+# parameters_postpass.yml (off: nothing is touched). Reports go to the run folder's postpass/.
+echo "[$(date -Is)] post-step: verify + repair (postpass.repair)"
+uv run --no-sync python -m eurlex_ontology_generation.postpass.wired \
+  --project . --env "${ENV_NAME:-local}" --report "$OUT/postpass" \
+  || echo "[$(date -Is)] post-step exit $? (chunk outputs left as the batches wrote them)"
+
 if [ -n "${SKIP_MERGE:-}" ]; then
   echo "[$(date -Is)] SKIP_MERGE set: no merge/refinement/export (chunk-level outputs only)"
 else

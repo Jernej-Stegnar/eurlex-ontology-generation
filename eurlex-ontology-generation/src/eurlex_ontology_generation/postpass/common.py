@@ -43,10 +43,14 @@ def _load(run: str | Path, d: str) -> pd.DataFrame:
     return pd.concat([pd.read_csv(f, dtype=str) for f in fs]).fillna("") if fs else pd.DataFrame()
 
 
-def load_run(run: str | Path) -> list[Chunk]:
-    """Final ontology and text of every chunk of a run, in the scorer's order."""
+def load_run(run: str | Path, final: str = "latest") -> list[Chunk]:
+    """Final ontology and text of every chunk of a run, in the scorer's order.
+
+    ``final``: which revision row is final (utils/run_tables.final_revisions): "latest" = the latest
+    round (what the merge and scripts/export_scorer_run.py read), "scorer" = the frozen scorer's rule
+    on a raw run folder (for runs scored before the PR #6 port)."""
     cand = _load(run, "ontology_candidates").drop_duplicates("chunk_id", keep="last").set_index("chunk_id")
-    rev = final_revisions(_load(run, "ontology_revisions"))
+    rev = final_revisions(_load(run, "ontology_revisions"), final)
     revw = _load(run, "ontology_reviews")
     texts = dict(zip(revw.chunk_id, revw.text)) if len(revw) else {}
     out = []
@@ -148,11 +152,17 @@ def claude_backend(run: str | Path) -> dict:
     return dict(g["llm_backends"]["claude"])
 
 
-class JsonCache:
-    """Append-only JSONL cache of LLM answers keyed by a hash of the request, shared by spot and full runs."""
+class CacheMiss(LookupError):
+    """A read-only cache was asked for an answer it does not hold (a $0 check would have paid for a call)."""
 
-    def __init__(self, path: str | Path):
-        self.path, self.lock, self.data = Path(path), threading.Lock(), {}
+
+class JsonCache:
+    """Append-only JSONL cache of LLM answers keyed by a hash of the request, shared by spot and full runs.
+
+    ``read_only``: a miss raises CacheMiss instead of computing, so a check that must cost nothing stops."""
+
+    def __init__(self, path: str | Path, read_only: bool = False):
+        self.path, self.lock, self.data, self.read_only = Path(path), threading.Lock(), {}, read_only
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 try:
@@ -168,6 +178,8 @@ class JsonCache:
     def get_or(self, key: str, compute: Callable[[], Any]) -> tuple[Any, bool]:
         if key in self.data:
             return self.data[key], True
+        if self.read_only:
+            raise CacheMiss(f"{self.path}: no stored answer for this request (read-only cache)")
         value = compute()
         with self.lock:
             self.data[key] = value

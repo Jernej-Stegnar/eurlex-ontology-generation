@@ -37,7 +37,7 @@ def _setup(a) -> tuple[dict, str, JsonCache]:
 
 
 def _chunks(a):
-    chunks = load_run(a.base)
+    chunks = load_run(a.base, a.final)
     if a.only:
         keep = {line.strip() for line in Path(a.only).read_text(encoding="utf-8").splitlines() if line.strip()}
         chunks = [c for c in chunks if c.chunk_id in keep]
@@ -187,6 +187,9 @@ def main(argv=None) -> None:
         p.add_argument("--model", default="claude-sonnet-5-5")
         p.add_argument("--workers", type=int, default=0)
         p.add_argument("--only", default="", help="file with one chunk id per line (spot test)")
+        p.add_argument("--final", default="latest", choices=["latest", "scorer"],
+                       help="which revision row is final: latest round, or the frozen scorer's rule on a raw "
+                            "folder (runs scored before the PR #6 port)")
         p.add_argument("--backend-run", default="", help="take the Claude backend block from this run's conf_env "
                                                           "(for a base run made with another provider)")
 

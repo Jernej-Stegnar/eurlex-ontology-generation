@@ -18,13 +18,22 @@ import pandas as pd
 FINAL = "_final"
 
 
-def final_revisions(rev: pd.DataFrame) -> pd.DataFrame:
-    """One revision row per chunk, indexed by chunk_id, with a boolean column ``_final``."""
+def final_revisions(rev: pd.DataFrame, rule: str = "latest") -> pd.DataFrame:
+    """One revision row per chunk, indexed by chunk_id, with a boolean column ``_final``.
+
+    ``rule="scorer"`` applies the frozen scorer's rule for a raw run folder whatever its columns:
+    the chunk's last row, final only when ``revision_status == "revised"``. Runs made before the
+    PR #6 port also have a ``round`` column, and were scored on the raw folder: there a
+    ``skipped_not_required`` row carries the round-1 revision forward, the scorer read the
+    candidate, and ``"latest"`` reads the revision (6 of 125 chunks differ in the 2026-12-03 dev run).
+    """
+    if rule not in ("latest", "scorer"):
+        raise ValueError(f"final_revisions: unknown rule {rule!r}")
     if rev.empty:
         return rev
     rows = rev.copy()
     status = rows["revision_status"].fillna("").astype(str)
-    if "round" in rows.columns:
+    if "round" in rows.columns and rule == "latest":
         order = pd.to_numeric(rows["round"], errors="coerce").fillna(0)
         rows = rows.assign(_order=order).sort_values("_order", kind="stable").drop(columns="_order")
         status = rows["revision_status"].fillna("").astype(str)
