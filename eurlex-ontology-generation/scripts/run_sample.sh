@@ -21,6 +21,7 @@
 #                     BATCH_PARALLEL (default 13) Kedro batches at a time, so the run waits about once per step
 #                     rather than once per step and Kedro batch. Results take minutes to hours: use it for full
 #                     samples (11+ acts), not for spot tests. The agent and the merge stay synchronous.
+#   CELLAR_CACHE      folder of cached Cellar facts for the statement step (default: RUNS_DIR/cellar_cache).
 # Outputs are upserted into the project's data/04_feature folders, so use a clean checkout or worktree
 # per run. Run a copy of this file: bash reads a script while it runs it, so editing it breaks a running driver.
 # The sample's bmin/bmax are batch ids of data/03_primary/chunk_batch_manifest.csv as committed with the
@@ -32,6 +33,7 @@ PROJ="$(pwd)"
 SAMPLE="${SAMPLE:-$PROJ/evaluation/samples/t3_sample.csv}"
 RUNS_DIR="${RUNS_DIR:-$PROJ/../../eurlex-runs}"
 OUT="$RUNS_DIR/$RUN"
+CELLAR_CACHE="${CELLAR_CACHE:-$RUNS_DIR/cellar_cache}"
 REVIEW_ROUNDS=2
 FROM_ROUND="${FROM_ROUND:-0}"
 MODE="${MODE:-pipeline}"
@@ -132,5 +134,14 @@ done
 cp data/03_primary/chunk_batch_manifest.csv "$OUT/"
 cp -r "conf/${ENV_NAME:-local}" "$OUT/conf_env"
 cp "$SAMPLE" "$OUT/"
+
+# Statement step: Cellar facts of each act tied to the sentence of the act that states them, on
+# the archived run folder (the scorer's input). Writes $OUT/statements.jsonl (side table; the rule
+# tables are not touched) and $OUT/statements.ttl (candidate nodes). No LLM call. Switch:
+# statements.enabled in the env's parameters_statements.yml (off: nothing is written).
+echo "[$(date -Is)] post-step: statements (statements.enabled)"
+uv run --no-sync python -m eurlex_ontology_generation.nonfit.wired_statements \
+  --project . --env "${ENV_NAME:-local}" --run "$OUT" --facts-dir "$CELLAR_CACHE" \
+  || echo "[$(date -Is)] statement step exit $? (no statements for this run)"
 [ -f "$LLM_USAGE_LOG" ] && echo "LLM spend $(uv run --no-sync python scripts/llm_spend.py "$LLM_USAGE_LOG" 2>&1 | tr '\n' ' ')"
 echo "end $(date -Is)"

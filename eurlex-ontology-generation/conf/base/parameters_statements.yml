@@ -1,0 +1,15 @@
+# Statement step of a sample run (scripts/run_sample.sh), after verify + repair and after the
+# run folder is archived. Not a Kedro node: it runs once over the run folder
+# (python -m eurlex_ontology_generation.nonfit.wired_statements).
+#
+# enabled: Cellar facts of each act in the run (entry into force, application, end of validity,
+# amending instructions) are tied to the one sentence of the act's chunk text that states them;
+# that sentence is the statement's verbatim quote. Output: <run>/statements.jsonl (a side table:
+# the rule tables are never touched), <run>/statements.ttl (candidate eo:ValidityStatement and
+# eo:Amendment nodes), nonfit_statements.jsonl, statements_summary.json. No LLM call: Cellar is
+# public and cached per act (the driver's CELLAR_CACHE folder).
+# Measured (2026-12-09, 12 dev acts): hard cases found with statement credit 67.1 -> 82.9%.
+# fetch: pull acts missing from the cache from the public Cellar SPARQL endpoint.
+statements:
+  enabled: true
+  fetch: true
