@@ -46,6 +46,7 @@ from ..utils.rdf_export import (
     namespaces,
     parse_celex,
 )
+from ..utils.constraint_groups import split_groups
 from ..utils.vocabulary import Vocabulary, load_vocabulary
 from .schema import CELEX, bind_prefixes
 
@@ -241,7 +242,20 @@ class PipelineGraphBuilder:
         g.add((CELEX[celex], RDF.type, OWL.NamedIndividual))
         return policy
 
-    def _constraint(self, g: Graph, node: URIRef, c: dict) -> None:
+    def _constraints(self, g: Graph, node: URIRef, constraints: list) -> None:
+        """A rule's constraints; alternatives (same ``group``, BACKLOG item 8) become one
+        odrl:LogicalConstraint with one odrl:or per member (ODRL 2.2 §2.5.2)."""
+        for item in split_groups(constraints):
+            if isinstance(item, list):
+                lc = BNode()
+                g.add((lc, RDF.type, ODRL.LogicalConstraint))
+                g.add((node, ODRL.constraint, lc))
+                for c in item:
+                    self._constraint(g, lc, c, link=ODRL["or"])
+            else:
+                self._constraint(g, node, item)
+
+    def _constraint(self, g: Graph, node, c: dict, link=ODRL.constraint) -> None:
         left = (
             c.get("left_operand")
             if c.get("left_operand") in self.vocab.left_operands
@@ -259,7 +273,7 @@ class PipelineGraphBuilder:
         unit = str(c.get("unit") or "").strip()
         if re.fullmatch(r"[A-Z]{3}", unit):
             g.add((cn, ODRL.unit, EU_CURRENCY[unit]))
-        g.add((node, ODRL.constraint, cn))
+        g.add((node, link, cn))
 
     # -------------------------------------------------------------- one chunk
     def drop_reason(self, r: dict, act_text_norm: str) -> str | None:
@@ -311,9 +325,7 @@ class PipelineGraphBuilder:
         self._action(g, node, str(r.get("action") or "").strip())
         g.add((node, ODRL.assignee, self._type_entity(g, party)))
         self._target(g, node, str(r.get("asset") or "").strip(), cnt)
-        for c in r.get("constraints") or []:
-            if isinstance(c, dict):
-                self._constraint(g, node, c)
+        self._constraints(g, node, r.get("constraints") or [])
         texts = (
             (self.eo.actionLabel, r.get("action_label")),
             (self.eo.actionObject, r.get("action_object")),

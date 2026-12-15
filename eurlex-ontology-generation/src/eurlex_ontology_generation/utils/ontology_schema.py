@@ -27,6 +27,11 @@ Unit = Annotated[str, StringConstraints(max_length=30)]
 # Verbatim span the element rests on; code locates it in the chunk and turns it
 # into a `source` with act offsets (utils/provenance.py). Capped like a description.
 EVIDENCE_HELP = "The sentence of the fragment this comes from, copied verbatim."
+# BACKLOG item 8 (construct "constraint_groups", off by default): conditions of one rule that are
+# alternatives share a group number; utils/constraint_groups.py turns them into an odrl:LogicalConstraint.
+GROUP_HELP = ("0 when this condition must hold together with the rule's other conditions. When the text "
+              "gives alternatives (any one of them is enough: 'A or B', 'one or more of the following'), "
+              "give each alternative the same number 1, 2, ...; a group needs at least two conditions.")
 
 
 def _lit(values) -> object:
@@ -79,7 +84,8 @@ def build_ontology_model(vocabulary_path: str | None = None, constructs: tuple[s
     the earlier opt-in ``quote`` field (T19 lever 3.1a, never switched on) was retired in its favour.
     """
     vocab: Vocabulary = load_vocabulary(vocabulary_path)
-    statement_constructs = tuple(c for c in constructs if c not in ("constraint_logic", "parties"))
+    statement_constructs = tuple(c for c in constructs
+                                 if c not in ("constraint_logic", "parties", "constraint_groups"))
 
     OntologyClass = create_model(
         "OntologyClass",
@@ -97,13 +103,15 @@ def build_ontology_model(vocabulary_path: str | None = None, constructs: tuple[s
         target=(Name, ...),
         description=(Text, ""),
     )
-    Constraint = create_model(
-        "Constraint",
+    constraint_fields = dict(
         left_operand=(_lit(vocab.left_operand_names), ...),
         operator=(_lit(vocab.operators), ...),
         right_operand=(Name, Field(description="Value copied from the text; dates as YYYY-MM-DD.")),
         unit=(Unit, ""),
     )
+    if "constraint_groups" in constructs:       # BACKLOG item 8: alternatives as an ODRL logical constraint
+        constraint_fields["group"] = (int, Field(0, ge=0, le=9, description=GROUP_HELP))
+    Constraint = create_model("Constraint", **constraint_fields)
     rule_fields = dict(
         action=(_lit([*vocab.action_names, OTHER_ACTION]), Field(description="Canonical verb.")),
         action_label=(Name, Field(description="The action as worded in the text, snake_case verb plus object.")),

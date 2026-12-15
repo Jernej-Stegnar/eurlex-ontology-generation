@@ -155,11 +155,17 @@ def generate_partial_ontologies(
     repair: dict | None = None,
     seed: int | None = None,
     drop_recitals: bool = False,
+    constraint_groups: dict | None = None,
 ) -> pd.DataFrame:
 
     # The system prompt carries the controlled vocabulary; render it once.
     rendered_system_prompt = render_prompt(system_prompt, vocabulary_path)
-    schema_model = build_ontology_model(vocabulary_path) if structured_output else None
+    # BACKLOG item 8 (off by default): alternative conditions as constraint groups
+    groups_on = bool((constraint_groups or {}).get("enabled"))
+    if groups_on and (constraint_groups or {}).get("note"):
+        rendered_system_prompt += "\n\n" + str(constraint_groups["note"]).strip()
+    constructs = ("constraint_groups",) if groups_on else ()
+    schema_model = build_ontology_model(vocabulary_path, constructs) if structured_output else None
     # corrects unsupported values before the cleanup would remove them (utils/repair.py)
     repairer = build_repairer(repair, vocabulary_path)
 

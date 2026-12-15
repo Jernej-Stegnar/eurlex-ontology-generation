@@ -17,6 +17,7 @@ import re
 from typing import Any
 
 from .changelog import change, class_target, rule_target
+from .constraint_groups import clean_groups
 from .entity_linking import Gazetteer, detect_kind, load_gazetteer
 from .ontology_schema import EXPECTED_TOP_LEVEL_KEYS, KINDS, RULE_KINDS
 from .vocabulary import Vocabulary, load_vocabulary, split_identifier
@@ -270,7 +271,11 @@ def normalize_chunk_ontology(onto: dict, vocab: Vocabulary | None = None,
                          target, before=c, after=sc)
                 if c.get("source"):
                     sc["source"] = c["source"]
+                if "group" in c:                # BACKLOG item 8: alternatives (only in the opt-in schema)
+                    sc["group"] = c["group"]
                 constraints.append(sc)
+            if any("group" in c for c in constraints):
+                constraints = clean_groups(constraints)
             # The model's own action_object is the object as worded in the text, with its
             # qualifiers; keep it. Only when it gave none, use the object split off the label.
             model_object = str(rule.get("action_object") or "").strip()
