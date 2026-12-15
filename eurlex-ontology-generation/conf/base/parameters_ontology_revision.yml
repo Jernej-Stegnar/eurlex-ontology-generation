@@ -10,16 +10,6 @@ ontology_revision:
   temperature: 0.0
   seed: 42           # Fixed sampling seed, so reruns with the same settings are comparable
   drop_recital_rules: true  # Drop rules tagged provision "recital" after every revision (T4 fix 3)
-  # BACKLOG item 8 (off by default): keep the constraint `group` field through revision; set it
-  # together with ontology_generation.constraint_groups (same note).
-  constraint_groups:
-    enabled: false
-    note: >-
-      Conditions of one rule: all conditions you list must hold together. When the text gives
-      alternatives for a condition (any one of them is enough: "A or B", "one or more of the
-      following", lettered points joined by "or"), list each alternative as its own constraint and
-      give them the same group number (1, then 2 for a second set of alternatives); every other
-      constraint keeps group 0.
   json_mode: true
 
   # Execution backend and parallelism settings for LLM inference

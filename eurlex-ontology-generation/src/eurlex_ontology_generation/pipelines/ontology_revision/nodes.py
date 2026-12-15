@@ -137,19 +137,13 @@ def revise_ontologies(
     missing_items: dict | None = None,
     seed: int | None = None,
     drop_recitals: bool = False,
-    constraint_groups: dict | None = None,
 ) -> pd.DataFrame:
     """Revise the chunks of one batch whose review requires it. After the LLM rewrites
     the ontology, every item of the review's to_add list gets an outcome, one small
     LLM call per item still missing (missing_items.py): column to_add_resolution."""
 
     rendered_system_prompt = render_prompt(system_prompt, vocabulary_path)
-    # BACKLOG item 8 (off by default): keep alternative-condition groups through revision
-    groups_on = bool((constraint_groups or {}).get("enabled"))
-    if groups_on and (constraint_groups or {}).get("note"):
-        rendered_system_prompt += "\n\n" + str(constraint_groups["note"]).strip()
-    constructs = ("constraint_groups",) if groups_on else ()
-    schema_model = build_ontology_model(vocabulary_path, constructs) if json_mode else None
+    schema_model = build_ontology_model(vocabulary_path) if json_mode else None
     # corrects unsupported values before the normaliser would remove them (utils/repair.py)
     repairer = build_repairer(repair, vocabulary_path)
 

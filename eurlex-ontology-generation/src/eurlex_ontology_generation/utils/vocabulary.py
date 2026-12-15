@@ -74,6 +74,8 @@ class Vocabulary:
     reserved_always: set[str]
     duty_allowlist: set[str]
     bare_core_names: set[str]
+    # BACKLOG item 8 (constraints.groups, off by default): alternative conditions as constraint groups
+    constraint_groups: bool = False
     # derived indexes
     action_synonyms: list[tuple[list[str], str]] = field(default_factory=list)
     relation_index: dict[str, tuple[str, bool]] = field(default_factory=dict)
@@ -218,7 +220,9 @@ class Vocabulary:
                     "operator": operator if operator in self.operators else "eq",
                     "right_operand": _normalize_value(left, right),
                     "unit": str(constraint.get("unit") or ""),
-                    "controlled": left in self.left_operands}
+                    "controlled": left in self.left_operands,
+                    # BACKLOG item 8: an alternative-group number, only when the model gave one
+                    **({"group": constraint["group"]} if "group" in constraint else {})}
         name = str(constraint.get("name") or "").strip()
         value = constraint.get("value")
         if not name or value in (None, ""):
@@ -348,6 +352,7 @@ def _build(raw: dict) -> Vocabulary:
         reserved_always=set(reserved["always"]),
         duty_allowlist=set(reserved["duty_allowlist"]),
         bare_core_names={_key(n) for n in reserved["bare_core_names"]},
+        constraint_groups=bool(cons.get("groups", False)),
     )
     syns = []
     for canonical, spec in vocab.actions.items():

@@ -27,7 +27,7 @@ Unit = Annotated[str, StringConstraints(max_length=30)]
 # Verbatim span the element rests on; code locates it in the chunk and turns it
 # into a `source` with act offsets (utils/provenance.py). Capped like a description.
 EVIDENCE_HELP = "The sentence of the fragment this comes from, copied verbatim."
-# BACKLOG item 8 (construct "constraint_groups", off by default): conditions of one rule that are
+# BACKLOG item 8 (vocabulary constraints.groups, off by default): conditions of one rule that are
 # alternatives share a group number; utils/constraint_groups.py turns them into an odrl:LogicalConstraint.
 GROUP_HELP = ("0 when this condition must hold together with the rule's other conditions. When the text "
               "gives alternatives (any one of them is enough: 'A or B', 'one or more of the following'), "
@@ -109,8 +109,10 @@ def build_ontology_model(vocabulary_path: str | None = None, constructs: tuple[s
         right_operand=(Name, Field(description="Value copied from the text; dates as YYYY-MM-DD.")),
         unit=(Unit, ""),
     )
-    if "constraint_groups" in constructs:       # BACKLOG item 8: alternatives as an ODRL logical constraint
-        constraint_fields["group"] = (int, Field(0, ge=0, le=9, description=GROUP_HELP))
+    # BACKLOG item 8: alternatives as an ODRL logical constraint (vocabulary constraints.groups, off by default)
+    if vocab.constraint_groups or "constraint_groups" in constructs:
+        # no minimum/maximum: not every structured-output decoder takes numeric bounds; clean_groups checks
+        constraint_fields["group"] = (int, Field(0, description=GROUP_HELP))
     Constraint = create_model("Constraint", **constraint_fields)
     rule_fields = dict(
         action=(_lit([*vocab.action_names, OTHER_ACTION]), Field(description="Canonical verb.")),

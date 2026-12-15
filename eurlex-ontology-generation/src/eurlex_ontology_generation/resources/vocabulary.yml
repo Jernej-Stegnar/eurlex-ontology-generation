@@ -176,6 +176,11 @@ constraints:
     procedure:   {odrl: false, keywords: [procedure, process, publication_in, approval, consultation, compliance, audit, audits, confidentiality, verification, monitor, monitoring, supervised_by, supervision, scale]}
     condition:   {odrl: false, keywords: [condition, conditions, requirement, requirements, criteria, criterion, principle, principles, rule_of_law, democratic, reform, reforms, track_record, consistent, prerequisite]}
   operators: [eq, neq, lt, lteq, gt, gteq, isA, isPartOf, isAnyOf, isAllOf, isNoneOf, hasPart]
+  # BACKLOG item 8, off by default: true adds a `group` number to every constraint of the extraction
+  # schema (generation and revision); constraints of one rule that share a number are alternatives
+  # and are exported as one odrl:LogicalConstraint with odrl:or (utils/constraint_groups.py).
+  # false = schema, prompts and outputs as before.
+  groups: false
   # phrase in a free-text value -> operator
   operator_cues:
     lteq: [until, by, before, no later than, not later than, at the latest, up to, maximum, not exceed, not exceeding, at most]

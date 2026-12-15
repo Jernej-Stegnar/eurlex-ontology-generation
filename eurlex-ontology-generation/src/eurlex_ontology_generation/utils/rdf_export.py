@@ -43,7 +43,7 @@ from typing import Any
 from rdflib import BNode, Graph, Literal, Namespace, URIRef
 from rdflib.namespace import DCTERMS, OWL, RDF, RDFS, SKOS, XSD
 
-from .constraint_groups import split_groups
+from .constraint_groups import constraint_slots
 from .review_layers import verdict_text
 from .vocabulary import Vocabulary, load_vocabulary, parse_date
 
@@ -485,41 +485,29 @@ def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
             _support(g, eo, node, r.get("support"))
             _review(g, eo, node, r.get("review_status"))
             evidence(node, r)
-            # BACKLOG item 8: alternatives (same `group`) become one odrl:LogicalConstraint with
-            # one odrl:or per member (ODRL 2.2 §2.5.2); without groups the loop is the old one.
-            for item in split_groups(r.get("constraints") or []):
-                members = [c for c in (item if isinstance(item, list) else [item]) if c.get("left_operand")]
-                holder = node
-                if isinstance(item, list) and len(members) >= 2:
-                    holder = BNode()
-                    g.add((node, ODRL.constraint, holder))
-                    g.add((holder, RDF.type, ODRL.LogicalConstraint))
-                    stats["logical_constraints"] = stats.get("logical_constraints", 0) + 1
-                for c in members:
-                    _export_constraint(g, holder, c, ODRL["or"] if holder is not node else ODRL.constraint,
-                                       vocab, eo, ns, stats)
+            # BACKLOG item 8: alternatives (same `group`) hang under one odrl:LogicalConstraint via
+            # odrl:or (constraint_slots); without groups every constraint hangs on the rule as before.
+            for c, holder, link in constraint_slots(g, node, r.get("constraints") or []):
+                left = c.get("left_operand")
+                if not left:
+                    continue
+                cn = BNode()
+                g.add((holder, link, cn))
+                g.add((cn, RDF.type, ODRL.Constraint))
+                spec = vocab.left_operands.get(left)
+                if spec is None:
+                    lo = eo[local_name(left)]
+                    g.add((lo, RDF.type, ODRL.LeftOperand))
+                else:
+                    lo = ODRL[left] if spec.get("odrl") else eo[left]
+                g.add((cn, ODRL.leftOperand, lo))
+                g.add((cn, ODRL.operator, ODRL[c.get("operator") or "eq"]))
+                g.add((cn, ODRL.rightOperand, _typed_right_operand(left, c.get("right_operand"))))
+                unit = c.get("unit")
+                if unit and re.fullmatch(r"[A-Z]{3}", unit):
+                    g.add((cn, ODRL.unit, EU_CURRENCY[unit]))
+                stats["evidence_links"] += add_evidence(g, ns, cn, c.get("provenance"))
+                stats["constraints"] += 1
             stats["rules"] += 1
     stats["triples"] = len(g)
     return g, stats
-
-
-def _export_constraint(g: Graph, holder, c: dict, link, vocab, eo, ns, stats: dict) -> None:
-    """One odrl:Constraint, linked from the rule (odrl:constraint) or from a logical constraint (odrl:or)."""
-    left = c.get("left_operand")
-    cn = BNode()
-    g.add((holder, link, cn))
-    g.add((cn, RDF.type, ODRL.Constraint))
-    spec = vocab.left_operands.get(left)
-    if spec is None:
-        lo = eo[local_name(left)]
-        g.add((lo, RDF.type, ODRL.LeftOperand))
-    else:
-        lo = ODRL[left] if spec.get("odrl") else eo[left]
-    g.add((cn, ODRL.leftOperand, lo))
-    g.add((cn, ODRL.operator, ODRL[c.get("operator") or "eq"]))
-    g.add((cn, ODRL.rightOperand, _typed_right_operand(left, c.get("right_operand"))))
-    unit = c.get("unit")
-    if unit and re.fullmatch(r"[A-Z]{3}", unit):
-        g.add((cn, ODRL.unit, EU_CURRENCY[unit]))
-    stats["evidence_links"] += add_evidence(g, ns, cn, c.get("provenance"))
-    stats["constraints"] += 1

@@ -15,17 +15,6 @@ ontology_generation:
   temperature: 0.1        # Controls randomness: lower values (close to 0) make output deterministic
   seed: 42                # Fixed sampling seed, so reruns with the same settings are comparable
   drop_recital_rules: true  # Drop rules the model tags provision "recital" (recitals do not bind; T4 fix 3)
-  # BACKLOG item 8 (off by default): alternative conditions of one rule share a constraint `group`
-  # number and are exported as an odrl:LogicalConstraint with odrl:or (utils/constraint_groups.py).
-  # Off = schema, prompt and outputs as before. Same switch in parameters_ontology_revision.yml.
-  constraint_groups:
-    enabled: false
-    note: >-
-      Conditions of one rule: all conditions you list must hold together. When the text gives
-      alternatives for a condition (any one of them is enough: "A or B", "one or more of the
-      following", lettered points joined by "or"), list each alternative as its own constraint and
-      give them the same group number (1, then 2 for a second set of alternatives); every other
-      constraint keeps group 0.
   num_ctx: 8192           # Ollama context window; set explicitly so it does not depend on the server default
   ontology_domain: ODRL   # Domain of the ontology
   json_mode: true

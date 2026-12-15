@@ -271,11 +271,7 @@ def normalize_chunk_ontology(onto: dict, vocab: Vocabulary | None = None,
                          target, before=c, after=sc)
                 if c.get("source"):
                     sc["source"] = c["source"]
-                if "group" in c:                # BACKLOG item 8: alternatives (only in the opt-in schema)
-                    sc["group"] = c["group"]
                 constraints.append(sc)
-            if any("group" in c for c in constraints):
-                constraints = clean_groups(constraints)
             # The model's own action_object is the object as worded in the text, with its
             # qualifiers; keep it. Only when it gave none, use the object split off the label.
             model_object = str(rule.get("action_object") or "").strip()
@@ -285,7 +281,8 @@ def normalize_chunk_ontology(onto: dict, vocab: Vocabulary | None = None,
             new_rule = {"action": norm["action"], "action_label": norm["action_label"],
                         "action_object": model_object or norm["action_object"],
                         "action_controlled": norm["controlled"],
-                        "party": party, "asset": asset, "constraints": constraints}
+                        # clean_groups (BACKLOG item 8): copies; keeps `group` only where alternatives share it
+                        "party": party, "asset": asset, "constraints": clean_groups(constraints)}
             if rule.get("assigner"):
                 new_rule["assigner"] = rule["assigner"]
             if rule.get("provision"):

@@ -13,6 +13,12 @@ normalisation and split a rule's constraints for the RDF writers.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
+from rdflib import BNode, Graph, Namespace
+from rdflib.namespace import RDF
+
+ODRL = Namespace("http://www.w3.org/ns/odrl/2/")
 # a logical constraint compares two or more constraints (ODRL 2.2 §2.5.2)
 MIN_MEMBERS = 2
 
@@ -57,3 +63,21 @@ def split_groups(constraints: list[dict]) -> list[dict | list[dict]]:
             where[g] = [c]
             out.append(where[g])
     return out
+
+
+def constraint_slots(
+    g: Graph, rule, constraints: list[dict]
+) -> Iterator[tuple[dict, object, object]]:
+    """Yield (constraint, holder, link) for an RDF writer: a single constraint hangs on the rule
+    (``odrl:constraint``); the members of an alternative group hang on one new odrl:LogicalConstraint
+    (``odrl:or``), which this adds to ``g`` under the rule. Members without a left operand are skipped
+    by the writer, so a group is written only when two or more members have one."""
+    for item in split_groups(constraints):
+        members = item if isinstance(item, list) else [item]
+        if len([c for c in members if c.get("left_operand")]) < MIN_MEMBERS:
+            yield from ((c, rule, ODRL.constraint) for c in members)
+            continue
+        lc = BNode()
+        g.add((lc, RDF.type, ODRL.LogicalConstraint))
+        g.add((rule, ODRL.constraint, lc))
+        yield from ((c, lc, ODRL["or"]) for c in members)

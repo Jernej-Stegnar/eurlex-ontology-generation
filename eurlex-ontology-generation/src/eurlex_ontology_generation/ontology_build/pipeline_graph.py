@@ -35,6 +35,7 @@ from rdflib.namespace import OWL, RDF, RDFS
 
 from ..nonfit.record import norm
 from ..postpass.common import Chunk, iter_rules, load_run
+from ..utils.constraint_groups import constraint_slots
 from ..utils.rdf_export import (
     DEFAULT_BASE_IRI,
     EU_CURRENCY,
@@ -46,7 +47,6 @@ from ..utils.rdf_export import (
     namespaces,
     parse_celex,
 )
-from ..utils.constraint_groups import split_groups
 from ..utils.vocabulary import Vocabulary, load_vocabulary
 from .schema import CELEX, bind_prefixes
 
@@ -245,15 +245,8 @@ class PipelineGraphBuilder:
     def _constraints(self, g: Graph, node: URIRef, constraints: list) -> None:
         """A rule's constraints; alternatives (same ``group``, BACKLOG item 8) become one
         odrl:LogicalConstraint with one odrl:or per member (ODRL 2.2 §2.5.2)."""
-        for item in split_groups(constraints):
-            if isinstance(item, list):
-                lc = BNode()
-                g.add((lc, RDF.type, ODRL.LogicalConstraint))
-                g.add((node, ODRL.constraint, lc))
-                for c in item:
-                    self._constraint(g, lc, c, link=ODRL["or"])
-            else:
-                self._constraint(g, node, item)
+        for c, holder, link in constraint_slots(g, node, constraints):
+            self._constraint(g, holder, c, link=link)
 
     def _constraint(self, g: Graph, node, c: dict, link=ODRL.constraint) -> None:
         left = (

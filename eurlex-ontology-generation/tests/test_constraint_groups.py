@@ -28,6 +28,10 @@ from eurlex_ontology_generation.utils.rdf_validate import (
     reasoner_check,
     validate_graph,
 )
+from eurlex_ontology_generation.utils.vocabulary import (
+    DEFAULT_VOCABULARY_PATH,
+    load_vocabulary,
+)
 
 TWO, THREE = 2, 3  # members of one alternative group; constraints on the test rule
 
@@ -42,6 +46,16 @@ def _c(value: str, group: int | None = None) -> dict:
     if group is not None:
         c["group"] = group
     return c
+
+
+@pytest.fixture
+def vocab_on(tmp_path: Path) -> str:
+    """A copy of the packaged vocabulary with constraints.groups switched on."""
+    raw = yaml.safe_load(DEFAULT_VOCABULARY_PATH.read_text(encoding="utf-8"))
+    raw["constraints"]["groups"] = True
+    path = tmp_path / "vocabulary_groups.yml"
+    path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    return str(path)
 
 
 # ------------------------------------------------------------------------------------------- helpers
@@ -62,32 +76,22 @@ def test_split_groups_gives_singles_and_alternative_lists_in_order():
 
 
 # -------------------------------------------------------------------------------------------- schema
-def _constraint_schema(constructs: tuple[str, ...]) -> dict:
-    schema = build_ontology_model(None, constructs).model_json_schema()
+def _constraint_props(vocabulary_path: str | None) -> dict:
+    schema = build_ontology_model(vocabulary_path).model_json_schema()
     return schema["$defs"]["Constraint"]["properties"]
 
 
-def test_schema_has_group_only_when_switched_on():
-    assert "group" not in _constraint_schema(())
-    assert "group" in _constraint_schema(("constraint_groups",))
+def test_switch_is_off_in_the_packaged_vocabulary():
+    assert load_vocabulary().constraint_groups is False
+    raw = yaml.safe_load(DEFAULT_VOCABULARY_PATH.read_text(encoding="utf-8"))
+    assert raw["constraints"]["groups"] is False
+
+
+def test_schema_has_group_only_when_switched_on(vocab_on):
+    assert "group" not in _constraint_props(None)
+    assert "group" in _constraint_props(vocab_on)
     fields = build_ontology_model(None, ("constraint_groups",)).model_fields
     assert "eo_statements" not in fields
-    # off = the schema the pipeline used before item 8
-    off = build_ontology_model(None).model_json_schema()
-    assert json.dumps(off, sort_keys=True) == json.dumps(
-        build_ontology_model(None, ()).model_json_schema(), sort_keys=True
-    )
-
-
-def test_switch_is_off_in_base_parameters():
-    conf = Path(__file__).resolve().parents[1] / "conf" / "base"
-    for step, name in (
-        ("ontology_generation", "parameters_ontology_generation.yml"),
-        ("ontology_revision", "parameters_ontology_revision.yml"),
-    ):
-        params = yaml.safe_load((conf / name).read_text(encoding="utf-8"))[step]
-        assert params["constraint_groups"]["enabled"] is False
-        assert "group" in params["constraint_groups"]["note"]
 
 
 # ------------------------------------------------------------------------------------------ normalise
@@ -177,7 +181,7 @@ def test_export_writes_one_logical_or_and_passes_shapes_and_hermit():
     rule = next(g.subjects(ODRL.constraint, lc))
     # the group + "in writing"
     assert len(list(g.objects(rule, ODRL.constraint))) == TWO
-    assert stats["constraints"] == THREE and stats["logical_constraints"] == 1
+    assert stats["constraints"] == THREE
     for shapes in (None, str(RESOURCES_DIR / "shapes_eo_extension.ttl")):
         _, _, summary = validate_graph(g, shapes)
         assert summary.get("violations", 0) == 0, summary
@@ -192,7 +196,9 @@ def test_export_without_groups_writes_no_logical_constraint():
         c.pop("group", None)
     g, stats = export_rdf(plain)
     assert not _logical(g)
-    assert "logical_constraints" not in stats and stats["constraints"] == THREE
+    assert stats["constraints"] == THREE
+    rule = next(iter(g.subjects(ODRL.constraint, None)))
+    assert len(list(g.objects(rule, ODRL.constraint))) == THREE
 
 
 # ----------------------------------------------------------------------------------- pipeline graph
@@ -245,9 +251,8 @@ def test_pipeline_graph_writes_the_group_and_graph_check_passes(tmp_path: Path):
     assert rep["passed"] and rep["hermit"]["consistent"] is True
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_generation_node_uses_the_switch(monkeypatch, enabled):
-    """Off: schema and system prompt as before; on: the group field and the note."""
+def _generation_call(monkeypatch, vocabulary_path: str | None) -> dict:
+    """The system prompt and schema the generation node sends (the fake call stops it)."""
     seen = {}
 
     def fake_chat(*args, schema_model=None, **kw):
@@ -271,16 +276,26 @@ def test_generation_node_uses_the_switch(monkeypatch, enabled):
         0,
         "m",
         0.0,
-        "SYSTEM",
+        "SYSTEM {operators}",
         "{text}",
         True,
         {"provider": "x"},
         structured_output=True,
+        vocabulary_path=vocabulary_path,
         max_attempts=1,
         rules_pass={"enabled": False},
         cleanup_candidates=False,
-        constraint_groups={"enabled": enabled, "note": "NOTE about group numbers"},
     )
-    props = seen["schema"].model_json_schema()["$defs"]["Constraint"]["properties"]
-    assert ("group" in props) is enabled
-    assert seen["system"].endswith("NOTE about group numbers") is enabled
+    return seen
+
+
+def test_generation_node_follows_the_vocabulary_switch(monkeypatch, vocab_on):
+    off = _generation_call(monkeypatch, None)
+    on = _generation_call(monkeypatch, vocab_on)
+
+    def props(seen: dict) -> dict:
+        return seen["schema"].model_json_schema()["$defs"]["Constraint"]["properties"]
+
+    assert "group" not in props(off) and "group" in props(on)
+    # the prompt does not change; the schema carries the guidance
+    assert on["system"] == off["system"]
