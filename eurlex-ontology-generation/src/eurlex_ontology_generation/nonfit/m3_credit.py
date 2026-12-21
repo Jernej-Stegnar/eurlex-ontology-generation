@@ -14,6 +14,11 @@ input that the rules did not find is credited when a statement
   calendar date must be written in it (construct_eval.wording_ok).
 M3 keeps v2's definition (rows with an eo flag, in the input) and is reported with and without the credit,
 also without rows hard only via amendment/sanction, as v2 does.
+
+"Found" is the judge's view, as the scorer's M3 counts it (Jernej 2026-12-21): a gold row is found when a model
+rule's ``j_gold_id`` in ``<name>_<gold>_chunk_judged.csv`` (next to the gold_status file) names it. The
+gold_status ``found`` column is the matcher's pairing before the judge; it is used only when no chunk_judged
+file exists, and the output says so.
 """
 from __future__ import annotations
 
@@ -55,6 +60,22 @@ def correct(stmt: dict, fact: dict) -> bool:
     if stmt.get("construct") == "amendment" and fact.get("operations"):
         return OP_CODE.get(stmt.get("kind")) in fact["operations"]
     return wording_ok(stmt) is not False
+
+
+def judged_path(status: str) -> Path:
+    """The scorer's ``<name>_<gold>_chunk_judged.csv`` that sits next to its ``_gold_status.csv``."""
+    p = Path(status)
+    return p.with_name(p.name.removesuffix("_gold_status.csv") + "_chunk_judged.csv")
+
+
+def judge_found(gs: pd.DataFrame, judged: pd.DataFrame) -> pd.DataFrame:
+    """gold_status with ``found`` set from the judge's pairing (``j_gold_id``); the matcher's value is kept in
+    ``found_matcher``."""
+    ids = set(judged["j_gold_id"].fillna("").astype(str)) - {""}
+    out = gs.copy()
+    out["found_matcher"] = out["found"]
+    out["found"] = out["gold_id"].astype(str).isin(ids).map({True: "True", False: "False"})
+    return out
 
 
 def credit(gs: pd.DataFrame, statements: list[dict], facts: dict[str, dict]) -> pd.DataFrame:
@@ -103,11 +124,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
     facts = gold_facts(a.gold_graph)
-    cols, credited = {}, []
+    cols, credited, views = {}, [], []
     for spec in a.runs:
         name, status, run, *side = spec.split("=", 3)
         st = statements_of(run, side[0].split(",")) if side else statements_of(run)
-        gs = credit(pd.read_csv(status, dtype=str), st, facts)
+        gs = pd.read_csv(status, dtype=str)
+        jp = judged_path(status)
+        if jp.exists():
+            gs = judge_found(gs, pd.read_csv(jp, dtype=str))
+            views.append(f"{name}: found = judge ({jp.name})")
+        else:
+            views.append(f"{name}: found = matcher (no {jp.name}; not comparable with the scorer's M3)")
+        gs = credit(gs, st, facts)
         cols[name] = m3(gs)
         credited += [{"run": name, "gold_id": r.gold_id, "note": r.credit_note}
                      for r in gs.itertuples() if r.credit_note]
@@ -115,7 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     rows = list(next(iter(cols.values()))) if cols else []
     table = "\n".join([f"| | {' | '.join(names)} |", "|---" * (len(names) + 1) + "|"]
                       + [f"| {k} | {' | '.join(str(cols[n][k]) for n in names)} |" for k in rows])
-    lines = ["M3 with statement credit (nonfit/m3_credit.py; frozen scorer v2 gold_status + run statements).", "",
+    lines = ["M3 with statement credit (nonfit/m3_credit.py; frozen scorer v2 gold_status + run statements).",
+             "Found rows: " + "; ".join(views) + ".", "",
              table, "", "Credited / covered `none` rows:"] + [f"- {c['run']} {c['gold_id']}: {c['note']}" for c in credited]
     text = "\n".join(lines)
     print(text)

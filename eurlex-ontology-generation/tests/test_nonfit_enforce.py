@@ -116,6 +116,28 @@ def test_m3_credit_counts_only_correct_statements_on_none_rows():
     assert res["M3 (v2, rules only)"].startswith("0.0%") and res["M3 with statement credit"] == "33.3% (1/3)"
 
 
+def test_m3_credit_takes_found_from_the_judge_like_the_scorer(tmp_path):
+    """A row the matcher paired but the judge rejected is not found (it can be credited); the CLI reads the
+    chunk_judged file next to the gold_status file and says which view it used."""
+    from eurlex_ontology_generation.nonfit import m3_credit as M
+    q = "This Regulation shall enter into force on the twentieth day following that of its publication."
+    gs = pd.DataFrame([
+        {"gold_id": "A-1", "CELEX": "A", "rule_type": "none", "flags": "validity", "quote": q, "found": "True", "in_input": "True"},
+        {"gold_id": "A-2", "CELEX": "A", "rule_type": "duty", "flags": "validity", "quote": "x", "found": "True", "in_input": "True"},
+        {"gold_id": "A-3", "CELEX": "A", "rule_type": "duty", "flags": "validity", "quote": "y", "found": "False", "in_input": "True"},
+    ])
+    judged = pd.DataFrame({"rid": ["A_1#0", "A_1#1", "A_1#2"], "j_gold_id": ["A-2", "", None]})
+    out = M.judge_found(gs, judged).set_index("gold_id")
+    assert out["found"].to_dict() == {"A-1": "False", "A-2": "True", "A-3": "False"}
+    assert out.loc["A-1", "found_matcher"] == "True"
+    st = [{"construct": "validity", "kind": "entry_into_force", "date": "", "CELEX": "A", "chunk_id": "A_1",
+           "nq": " ".join(q.lower().replace(".", "").split())}]
+    res = M.m3(M.credit(M.judge_found(gs, judged), st, {"A-1": {"validity_kind": "entryIntoForce", "date": ""}}))
+    assert res["M3 (v2, rules only)"] == "33.3% (1/3)" and res["M3 with statement credit"] == "66.7% (2/3)"
+    status = tmp_path / "r_locked_gold_status.csv"
+    assert M.judged_path(str(status)) == tmp_path / "r_locked_chunk_judged.csv"
+
+
 def test_construct_eval_counts_recall_fields_and_landing(tmp_path, monkeypatch):
     text = ("Article 4 This Directive shall apply from 1 May 2020. Directive 94/62/EC is amended as follows: "
             "Article 5 is repealed.")
