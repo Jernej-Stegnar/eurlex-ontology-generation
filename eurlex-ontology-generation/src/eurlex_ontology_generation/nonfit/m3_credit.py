@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from . import strict_credit as SC
 from .catalog import FLAG_CONSTRUCT
 from .construct_eval import KIND_IRI, OP_CODE, gold_facts, wording_ok
 from .evaluate import quotes_overlap
@@ -117,11 +118,24 @@ def m3(gs: pd.DataFrame) -> dict:
             "`none` rows credited by a statement": int(hard["credited"].sum())}
 
 
+def _scored(gs: pd.DataFrame, st: list[dict], facts: dict, strict: bool) -> tuple[pd.DataFrame, dict]:
+    """Credit and M3 in the chosen mode; the strict mode also reports the spurious statements per source."""
+    if not strict:
+        gs = credit(gs, st, facts)
+        return gs, m3(gs)
+    gs = SC.credit_strict(gs, st, facts)
+    res = m3(gs)
+    for src, d in sorted(SC.spurious(gs, st).items()):
+        res[f"statements from {src}: overlapping no gold row"] = f"{d['no_gold_row']} of {d['statements']}"
+    return gs, res
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+", help="NAME=GOLD_STATUS_CSV=RUN_DIR[=STATEMENTS_JSONL[,STATEMENTS_JSONL]]")
     ap.add_argument("--gold-graph", default=None)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--strict", action="store_true", help="one statement per row; fields vs the gold row")
     a = ap.parse_args(argv)
     facts = gold_facts(a.gold_graph)
     cols, credited, views = {}, [], []
@@ -135,15 +149,15 @@ def main(argv: list[str] | None = None) -> int:
             views.append(f"{name}: found = judge ({jp.name})")
         else:
             views.append(f"{name}: found = matcher (no {jp.name}; not comparable with the scorer's M3)")
-        gs = credit(gs, st, facts)
-        cols[name] = m3(gs)
+        gs, cols[name] = _scored(gs, st, facts, a.strict)
         credited += [{"run": name, "gold_id": r.gold_id, "note": r.credit_note}
                      for r in gs.itertuples() if r.credit_note]
     names = list(cols)
     rows = list(next(iter(cols.values()))) if cols else []
     table = "\n".join([f"| | {' | '.join(names)} |", "|---" * (len(names) + 1) + "|"]
                       + [f"| {k} | {' | '.join(str(cols[n][k]) for n in names)} |" for k in rows])
-    lines = ["M3 with statement credit (nonfit/m3_credit.py; frozen scorer v2 gold_status + run statements).",
+    mode = "strict (one statement, one row; fields vs the gold row)" if a.strict else "default"
+    lines = [f"M3 with statement credit (nonfit/m3_credit.py, {mode}; frozen scorer gold_status + run statements).",
              "Found rows: " + "; ".join(views) + ".", "",
              table, "", "Credited / covered `none` rows:"] + [f"- {c['run']} {c['gold_id']}: {c['note']}" for c in credited]
     text = "\n".join(lines)
