@@ -8,6 +8,7 @@ import pytest
 
 from eurlex_ontology_generation.agent.extraction import run_chunk
 from eurlex_ontology_generation.nonfit import construct_eval as CE
+from eurlex_ontology_generation.nonfit import m3_credit as M3C
 from eurlex_ontology_generation.nonfit.cards import Card
 from eurlex_ontology_generation.nonfit.cases import Case
 from eurlex_ontology_generation.nonfit.catalog import affected_chunks, build_catalog, guidance
@@ -119,7 +120,7 @@ def test_m3_credit_counts_only_correct_statements_on_none_rows():
 def test_m3_credit_takes_found_from_the_judge_like_the_scorer(tmp_path):
     """A row the matcher paired but the judge rejected is not found (it can be credited); the CLI reads the
     chunk_judged file next to the gold_status file and says which view it used."""
-    from eurlex_ontology_generation.nonfit import m3_credit as M
+    M = M3C  # noqa: N806
     q = "This Regulation shall enter into force on the twentieth day following that of its publication."
     gs = pd.DataFrame([
         {"gold_id": "A-1", "CELEX": "A", "rule_type": "none", "flags": "validity", "quote": q, "found": "True", "in_input": "True"},
