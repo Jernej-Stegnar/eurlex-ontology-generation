@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from eurlex_ontology_generation.nonfit.catalog import build_catalog  # noqa: E402
 from eurlex_ontology_generation.nonfit.context import article_context  # noqa: E402
 from eurlex_ontology_generation.nonfit.decisions import (  # noqa: E402
-    REJECT_REASONS, DecisionError, append, make_decision)
+    REJECT_REASONS, DecisionError, append, make_band_decision, make_decision)
 from eurlex_ontology_generation.nonfit.impact import effect  # noqa: E402
 from eurlex_ontology_generation.nonfit.confidence import family_line, load_anchors  # noqa: E402
 from eurlex_ontology_generation.nonfit.review import (  # noqa: E402
@@ -128,6 +128,7 @@ _swipe = components.declare_component("swipe_card", path=str(Path(__file__).reso
 SAMPLES = folder / "samples.jsonl"       # one line per drawn sample (tier, seed, case ids): what a bulk step relied on
 AUTO_OFF = folder / "auto_off"           # T25: present = auto-acceptance paused (undo creates it, resume removes it)
 NEED = verdicts_needed(0)                # explicit verdicts a group needs, with no disagreement, to be trusted
+QUOTE_PREVIEW = 140                      # characters of a case's quote shown in the compact case list
 
 # T25 metric set A: score bands earn trust from explicit verdicts; a trusted band's unreviewed, gated-in cases are
 # accepted with an `auto` line, except 1 in AUDIT_EVERY, which are asked (audit).
@@ -141,7 +142,7 @@ if auto_now and not AUTO_OFF.exists():
         v = band_agr[band]
         lb = lower_bound(v["agree"], v["agree"] + v["disagree"])
         try:
-            append(bundle.decisions_path, make_decision(
+            append(bundle.decisions_path, make_band_decision(
                 by_id[card_id], "case", who="auto", version=states[card_id].version, known_cards=known, case_id=case_id,
                 verdict="accept", via="auto", band=band, extra_cases=[x for x, _ in merged.get(card_id, [])],
                 reason=f"score band {band} trusted: {v['agree']}/{v['agree'] + v['disagree']} of your verdicts accepted, "
@@ -423,31 +424,7 @@ def rule_panel(card) -> None:
 
     in_deck = st.session_state.get("deck") == cid and queue_now
     if in_deck:
-        r = queue_now[0]
-        value = _swipe(card=card_payload(card, r, judged_total - len(todo) + 1, judged_total), key=f"deck-{cid}",
-                       default=None)
-        if apply_deck_action(card, value, via=via_of(r)):
-            st.rerun()
-        st.caption(("🔎 Audit: a case of a trusted score band, asked to keep the band honest · " if r["audit"] else "")
-                   + r["score_line"])
-        s1, s2 = st.columns([0.7, 0.3], vertical_alignment="center")
-        with s1.expander("Plain buttons (if the card does not respond)"):
-            b0, b1, b2, b3 = st.columns(4)
-            if b0.button("✕ Doesn't fit", key=f"deck-no-{cid}", use_container_width=True):
-                if deck_act(card, "misfit", r["case_id"], (r["agent"] or {}).get("reason_code") or "other", via=via_of(r)):
-                    st.rerun()
-            if b1.button("✓ Fits", key=f"deck-yes-{cid}", use_container_width=True):
-                if deck_act(card, "fit", r["case_id"], via=via_of(r)):
-                    st.rerun()
-            if b2.button("Skip", key=f"deck-skip-{cid}", use_container_width=True):
-                deck_act(card, "skip", r["case_id"])
-                st.rerun()
-            if b3.button("↶ Undo", key=f"deck-undo-{cid}", use_container_width=True):
-                if deck_act(card, "undo", r["case_id"]):
-                    st.rerun()
-        if s2.button("Stop reviewing", key=f"deck-stop-{cid}", use_container_width=True):
-            st.session_state.deck = None
-            st.rerun()
+        deck_view(card, queue_now[0], judged_total - len(todo) + 1, judged_total)
         return
     if st.session_state.get("deck") == cid and not queue_now:
         st.session_state.deck = None
@@ -460,6 +437,34 @@ def rule_panel(card) -> None:
             st.rerun()
     decision_panel(card, summ, todo)
     all_cases(card, rows, pre)
+
+
+def deck_view(card, r: dict, position: int, judged_total: int) -> None:
+    """The swipe card for one case of a rule under review, with plain buttons as a fallback."""
+    cid = card.card_id
+    value = _swipe(card=card_payload(card, r, position, judged_total), key=f"deck-{cid}", default=None)
+    if apply_deck_action(card, value, via=via_of(r)):
+        st.rerun()
+    st.caption(("🔎 Audit: a case of a trusted score band, asked to keep the band honest · " if r["audit"] else "")
+               + r["score_line"])
+    s1, s2 = st.columns([0.7, 0.3], vertical_alignment="center")
+    with s1.expander("Plain buttons (if the card does not respond)"):
+        b0, b1, b2, b3 = st.columns(4)
+        if b0.button("✕ Doesn't fit", key=f"deck-no-{cid}", use_container_width=True):
+            if deck_act(card, "misfit", r["case_id"], (r["agent"] or {}).get("reason_code") or "other", via=via_of(r)):
+                st.rerun()
+        if b1.button("✓ Fits", key=f"deck-yes-{cid}", use_container_width=True):
+            if deck_act(card, "fit", r["case_id"], via=via_of(r)):
+                st.rerun()
+        if b2.button("Skip", key=f"deck-skip-{cid}", use_container_width=True):
+            deck_act(card, "skip", r["case_id"])
+            st.rerun()
+        if b3.button("↶ Undo", key=f"deck-undo-{cid}", use_container_width=True):
+            if deck_act(card, "undo", r["case_id"]):
+                st.rerun()
+    if s2.button("Stop reviewing", key=f"deck-stop-{cid}", use_container_width=True):
+        st.session_state.deck = None
+        st.rerun()
 
 
 def decision_panel(card, summ: dict, todo: list) -> None:
@@ -508,8 +513,8 @@ def all_cases(card, rows: list[dict], pre: list[dict]) -> None:
             auto = r["verdict_source"] == "case" and states[cid].case_verdicts.get(r["case_id"], {}).get("via") == "auto"
             mark = "🤖" if auto else (VERDICT_ICON[r["verdict"]] if r not in pre else "☑️")
             c1, c2, c3 = st.columns([0.7, 0.15, 0.15], vertical_alignment="center")
-            c1.markdown(f"{mark} **{esc((r['act'] + ' ' + r['article']).strip())}** — {esc(r['quote'][:140])}"
-                        + ("…" if len(r["quote"]) > 140 else "") + f"  \n<span class='muted'>{esc(r['score_line'])}</span>",
+            c1.markdown(f"{mark} **{esc((r['act'] + ' ' + r['article']).strip())}** — {esc(r['quote'][:QUOTE_PREVIEW])}"
+                        + ("…" if len(r["quote"]) > QUOTE_PREVIEW else "") + f"  \n<span class='muted'>{esc(r['score_line'])}</span>",
                         unsafe_allow_html=True)
             if c2.button("Fits", key=f"acc-{cid}-{r['case_id']}", use_container_width=True):
                 if deck_act(card, "fit", r["case_id"], via=via_of(r)):
@@ -641,26 +646,36 @@ def calibrate_screen() -> None:
                    f"this group is below {res['bound']:.0%}.")
     todo = [(c_, k) for c_, k in sample if k not in states[c_].case_verdicts]
     if todo:
-        card_id, case_id = todo[0]
-        card = bundle.card(card_id)
-        r = next(x for x in case_rows(bundle, card, states[card_id], agent=bundle.agent(card)) if x["case_id"] == case_id)
-        value = _swipe(card=card_payload(card, r, res["checked"] + 1, res["size"]), key="calib", default=None)
-        if apply_deck_action(card, value, via="sample"):
-            st.rerun()
-        fits = bool((r["agent"] or {}).get("fits"))
-        b1, b2 = st.columns(2)
-        if b1.button("The agent is right", type="primary", use_container_width=True, key=f"chk-ok-{case_id}"):
-            if deck_act(card, "fit" if fits else "misfit", case_id, (r["agent"] or {}).get("reason_code") or "other",
-                        via="sample"):
-                st.rerun()
-        if b2.button("The agent is wrong", use_container_width=True, key=f"chk-no-{case_id}"):
-            if deck_act(card, "misfit" if fits else "fit", case_id, "other", via="sample"):
-                st.rerun()
+        judge_sample_case(*todo[0], res)
         return
+    apply_group_screen(tier, res, open_rest)
+
+
+def judge_sample_case(card_id: str, case_id: str, res: dict) -> None:
+    """The swipe card for the next case of a calibration sample, with right / wrong buttons."""
+    card = bundle.card(card_id)
+    r = next(x for x in case_rows(bundle, card, states[card_id], agent=bundle.agent(card)) if x["case_id"] == case_id)
+    value = _swipe(card=card_payload(card, r, res["checked"] + 1, res["size"]), key="calib", default=None)
+    if apply_deck_action(card, value, via="sample"):
+        st.rerun()
+    fits = bool((r["agent"] or {}).get("fits"))
+    b1, b2 = st.columns(2)
+    if b1.button("The agent is right", type="primary", use_container_width=True, key=f"chk-ok-{case_id}"):
+        if deck_act(card, "fit" if fits else "misfit", case_id, (r["agent"] or {}).get("reason_code") or "other",
+                    via="sample"):
+            st.rerun()
+    if b2.button("The agent is wrong", use_container_width=True, key=f"chk-no-{case_id}"):
+        if deck_act(card, "misfit" if fits else "fit", case_id, "other", via="sample"):
+            st.rerun()
+
+
+def apply_group_screen(tier: str, res: dict, open_rest: list) -> None:
+    """After a finished sample: apply the agent's verdict to the rest of the group once trust is earned."""
     lb = 1 - res["bound"] if res["checked"] else 0.0
     if lb >= TRUST_TARGET and open_rest:
         verdict = "accept" if tier == "sure_fit" else "reject"
-        if st.button(f"Apply the agent's verdict ({'fits' if verdict == 'accept' else "doesn't fit"}) to the "
+        verdict_label = "fits" if verdict == "accept" else "doesn't fit"
+        if st.button(f"Apply the agent's verdict ({verdict_label}) to the "
                      f"{len(open_rest)} remaining cases on open rules", type="primary", key="chk_apply"):
             by_card = {c.card_id: c for c in bundle.cards}
             for card_id, case_id in open_rest:

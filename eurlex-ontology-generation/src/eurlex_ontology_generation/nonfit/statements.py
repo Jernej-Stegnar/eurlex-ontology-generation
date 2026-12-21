@@ -30,6 +30,7 @@ operation the quote's own formula names, because the act text is ground truth; C
 ``cellar_operation`` and differences are counted. Facts anchored to the same sentence with the same kind and
 amended act become one statement (one amending instruction). ``source`` is ``cellar``.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -47,24 +48,51 @@ from .scan import load_run
 
 SOURCE = "cellar"
 DETECTOR = "cellar-statements"
+# acts before this year are also cited with a two-digit year ("98/34")
+SHORT_NUMBER_FROM = 2000
+MIN_SENTENCE = 15  # shorter "sentences" are headings or fragments, never an anchor
 P_REPLACES = "cdm:resource_legal_replaces_resource_legal"
-KIND_OF = {"entryIntoForce": "entry_into_force", "application": "application", "endOfValidity": "end_of_validity"}
-VALIDITY_RX = {
-    "entryIntoForce": re.compile(r"\benter(?:s|ed)? into force\b|\bentry into force\b", re.I),
-    "application": re.compile(r"\bappl(?:y|ies)\b|\bapplicable\b", re.I),
-    "endOfValidity": re.compile(r"\bexpire|\buntil\b|\bcease|\bvalid (?:until|for)\b|\bno longer\b", re.I),
+KIND_OF = {
+    "entryIntoForce": "entry_into_force",
+    "application": "application",
+    "endOfValidity": "end_of_validity",
 }
-CAL_DATE = re.compile(r"\b(\d{1,2}) (January|February|March|April|May|June|July|August|September|October|November|"
-                      r"December) ((?:19|20)\d\d)\b")
+VALIDITY_RX = {
+    "entryIntoForce": re.compile(
+        r"\benter(?:s|ed)? into force\b|\bentry into force\b", re.I
+    ),
+    "application": re.compile(r"\bappl(?:y|ies)\b|\bapplicable\b", re.I),
+    "endOfValidity": re.compile(
+        r"\bexpire|\buntil\b|\bcease|\bvalid (?:until|for)\b|\bno longer\b", re.I
+    ),
+}
+CAL_DATE = re.compile(
+    r"\b(\d{1,2}) (January|February|March|April|May|June|July|August|September|October|November|"
+    r"December) ((?:19|20)\d\d)\b"
+)
 # The detectors' amending formulas (shared, measured in P0: left unchanged) plus a bare "is replaced" ("Framework
 # Decision 2001/413/JHA is replaced with regard to ..."), safe here because the sentence must also name the act.
-AMEND_RX = _CUE_RX["amendment"] + [re.compile(r"\b(?:is|are) (?:hereby )?replaced\b", re.I)]
+AMEND_RX = _CUE_RX["amendment"] + [
+    re.compile(r"\b(?:is|are) (?:hereby )?replaced\b", re.I)
+]
 # The quote's own formula -> catalog kind; same words as construct_eval.KIND_WORDS, most specific first.
-TEXT_OP = [("repeal", re.compile(r"\brepealed\b", re.I)), ("deletion", re.compile(r"\bdeleted\b", re.I)),
-           ("replacement", re.compile(r"\breplaced\b|\bsubstituted\b", re.I)),
-           ("addition", re.compile(r"\binserted\b|\badded\b", re.I)), ("amendment", re.compile(r"\bamended\b", re.I))]
-OP_KIND = {"R": "replacement", "J": "addition", "A": "repeal", "DEL": "deletion", "M": "amendment"}
-LOCATION_WORD = re.compile(r"\b(?:Article|Articles|Annex|Annexes|point|points|paragraph|paragraphs)\b", re.I)
+TEXT_OP = [
+    ("repeal", re.compile(r"\brepealed\b", re.I)),
+    ("deletion", re.compile(r"\bdeleted\b", re.I)),
+    ("replacement", re.compile(r"\breplaced\b|\bsubstituted\b", re.I)),
+    ("addition", re.compile(r"\binserted\b|\badded\b", re.I)),
+    ("amendment", re.compile(r"\bamended\b", re.I)),
+]
+OP_KIND = {
+    "R": "replacement",
+    "J": "addition",
+    "A": "repeal",
+    "DEL": "deletion",
+    "M": "amendment",
+}
+LOCATION_WORD = re.compile(
+    r"\b(?:Article|Articles|Annex|Annexes|point|points|paragraph|paragraphs)\b", re.I
+)
 
 
 # ------------------------------------------------------------------------------------------------ helpers
@@ -76,7 +104,7 @@ def act_mention(celex: str) -> re.Pattern | None:
         return None
     year, num = m.group(1), str(int(m.group(2)))
     forms = [rf"{year}/{num}", rf"{num}/{year}"]
-    if int(year) < 2000:
+    if int(year) < SHORT_NUMBER_FROM:
         forms += [rf"{year[2:]}/{num}", rf"{num}/{year[2:]}"]
     return re.compile(r"(?<![\d/])(?:" + "|".join(forms) + r")(?!\d)")
 
@@ -84,8 +112,10 @@ def act_mention(celex: str) -> re.Pattern | None:
 HEADING = re.compile(r"\bArticle\s+\d+[a-z]?\b")
 VERB = re.compile(r"\b(?:shall|may|must|is|are)\b")
 THIS_START = re.compile(r"\b(?:This|It|They)\b")
-ACT_PHRASE = re.compile(r"(?:(?:Commission|Council|Implementing|Delegated|Framework) )*"
-                        r"(?:Regulation|Directive|Decision|Joint Action)\b")
+ACT_PHRASE = re.compile(
+    r"(?:(?:Commission|Council|Implementing|Delegated|Framework) )*"
+    r"(?:Regulation|Directive|Decision|Joint Action)\b"
+)
 
 
 def trim_heading(text: str, start: int) -> str:
@@ -95,7 +125,7 @@ def trim_heading(text: str, start: int) -> str:
     between that heading and ``start``."""
     pre = text[:start]
     heads = list(HEADING.finditer(pre)) if start > 0 else []
-    if heads and not VERB.search(pre[heads[-1].end():]):
+    if heads and not VERB.search(pre[heads[-1].end() :]):
         return text[start:].strip()
     return text
 
@@ -121,7 +151,7 @@ def other_date(sentence: str, date: str) -> bool:
 
 def date_expression(sentence: str, rx: re.Pattern) -> str:
     m = rx.search(sentence)
-    return sentence[m.end():].strip(" .;:,") if m else ""
+    return sentence[m.end() :].strip(" .;:,") if m else ""
 
 
 class ActText:
@@ -134,13 +164,20 @@ class ActText:
         sents, seen = [], set()
         for cid, text in chunks:
             for start, s in sentences(text or ""):
-                if start < body[cid] or len(s) < 15:
+                if start < body[cid] or len(s) < MIN_SENTENCE:
                     continue
                 k = norm(s)
                 if k in seen:
                     continue
                 seen.add(k)
-                sents.append({"chunk_id": cid, "text": s, "article": article_at(text, start), "n": k})
+                sents.append(
+                    {
+                        "chunk_id": cid,
+                        "text": s,
+                        "article": article_at(text, start),
+                        "n": k,
+                    }
+                )
         kept: list[dict] = []
         for x in sorted(sents, key=lambda x: -len(x["n"])):
             if not any(x["n"] in k["n"] for k in kept):
@@ -151,9 +188,11 @@ class ActText:
 
 
 # ------------------------------------------------------------------------------------------------ anchoring
-VERB_FORMULA = {"entryIntoForce": re.compile(r"\bshall enter into force\b", re.I),
-                 "application": re.compile(r"\bshall apply\b|\bshall be applicable\b", re.I),
-                 "endOfValidity": re.compile(r"\bshall (?:expire|cease)\b", re.I)}
+VERB_FORMULA = {
+    "entryIntoForce": re.compile(r"\bshall enter into force\b", re.I),
+    "application": re.compile(r"\bshall apply\b|\bshall be applicable\b", re.I),
+    "endOfValidity": re.compile(r"\bshall (?:expire|cease)\b", re.I),
+}
 THIS_ACT_START = re.compile(r"^(?:This (?:Regulation|Decision|Directive)|It|They)\b")
 
 
@@ -187,9 +226,18 @@ def anchor_validity(f: dict, act: ActText) -> tuple[dict | None, str]:
     else:
         cands = [s for s in cands if THIS_ACT_START.search(s["text"])]
     art = (f.get("article") or "").split(".")[0]
-    scored = [(bool(VERB_FORMULA[f["kind"]].search(s["text"])) + (bool(art) and s["article"] == art), s)
-              for s in cands]
-    return _pick(scored, f"no enacting-terms sentence with the {KIND_OF[f['kind']]} formula for this act")
+    scored = [
+        (
+            bool(VERB_FORMULA[f["kind"]].search(s["text"]))
+            + (bool(art) and s["article"] == art),
+            s,
+        )
+        for s in cands
+    ]
+    return _pick(
+        scored,
+        f"no enacting-terms sentence with the {KIND_OF[f['kind']]} formula for this act",
+    )
 
 
 def anchor_amendment(f: dict, act: ActText) -> tuple[dict | None, str]:
@@ -213,11 +261,12 @@ def anchor_amendment(f: dict, act: ActText) -> tuple[dict | None, str]:
             if not m:
                 continue
             cue = min(c.start() for r in AMEND_RX for c in [r.search(t)] if c)
-            m = ([x for x in tgt.finditer(t) if x.start() < cue] or [m])[-1]    # the mention that is the subject,
-            ph = [p for p in ACT_PHRASE.finditer(t[:m.start()])]               # not one in the article heading
+            # the mention that is the subject, not one in the article heading
+            m = ([x for x in tgt.finditer(t) if x.start() < cue] or [m])[-1]
+            ph = list(ACT_PHRASE.finditer(t[: m.start()]))
             t = trim_heading(t, ph[-1].start()) if ph else t
             m = tgt.search(t)
-            if LOCATION_WORD.search(t[:m.start()]):
+            if LOCATION_WORD.search(t[: m.start()]):
                 continue
             score = 2
         else:
@@ -227,8 +276,12 @@ def anchor_amendment(f: dict, act: ActText) -> tuple[dict | None, str]:
             t = trim_heading(t, lm.start())
             score = 1 + bool(tgt.search(t))
         scored.append((2 * score + (text_kind(t) == want), {**s, "text": t}))
-    return _pick(scored, f"no amending sentence names {f['target']}" if whole or not named_in_body
-                 else f"no amending sentence names {f['location']}")
+    return _pick(
+        scored,
+        f"no amending sentence names {f['target']}"
+        if whole or not named_in_body
+        else f"no amending sentence names {f['location']}",
+    )
 
 
 # ------------------------------------------------------------------------------------------------ the step
@@ -237,15 +290,32 @@ def facts_of(facts: dict) -> tuple[list[dict], list[dict]]:
     mapped, unmapped = extract(facts)
     covered = {f["target"] for f in mapped if f["fact"] == "amendment"}
     for d in facts.get("direct", []):
-        if d["p"] == P_REPLACES and d["o"] not in covered and re.fullmatch(r"3\d{4}[A-Z]{1,2}\d{4}", d["o"] or ""):
-            mapped.append({"celex": facts["celex"], "prop": P_REPLACES, "fact": "amendment", "target": d["o"],
-                           "op": "R", "raw_location": "", "location": "whole act", "key": ("Act", ""),
-                           "modifying": "", "date": "", "end": ""})
+        if (
+            d["p"] == P_REPLACES
+            and d["o"] not in covered
+            and re.fullmatch(r"3\d{4}[A-Z]{1,2}\d{4}", d["o"] or "")
+        ):
+            mapped.append(
+                {
+                    "celex": facts["celex"],
+                    "prop": P_REPLACES,
+                    "fact": "amendment",
+                    "target": d["o"],
+                    "op": "R",
+                    "raw_location": "",
+                    "location": "whole act",
+                    "key": ("Act", ""),
+                    "modifying": "",
+                    "date": "",
+                    "end": "",
+                }
+            )
     return mapped, unmapped
 
 
-def statements_for_act(celex: str, chunks: list[tuple[str, str]], facts: dict, run: str = "") \
-        -> tuple[list[dict], list[NonFitRecord], dict]:
+def statements_for_act(
+    celex: str, chunks: list[tuple[str, str]], facts: dict, run: str = ""
+) -> tuple[list[dict], list[NonFitRecord], dict]:
     act = ActText(chunks)
     mapped, unmapped = facts_of(facts)
     out: dict[tuple, dict] = {}
@@ -256,54 +326,117 @@ def statements_for_act(celex: str, chunks: list[tuple[str, str]], facts: dict, r
         s, why = anchor_validity(f, act) if validity else anchor_amendment(f, act)
         if s is None:
             st["unanchored"] += 1
-            what = (f"{KIND_OF[f['kind']]} {f['date']}" if validity
-                    else f"{OP_KIND.get(f['op'], f['op'])} of {f['target']} {f['location']}")
-            nonfit.append(NonFitRecord(run=run, CELEX=celex, chunk_id="", category=f["fact"], detector=f"{DETECTOR}:unanchored",
-                                       quote="", anchored=False, article=f.get("article", ""),
-                                       why=f"Cellar fact not tied to a sentence of the act: {why}.",
-                                       text=f"{f['prop']}: {what}"))
+            what = (
+                f"{KIND_OF[f['kind']]} {f['date']}"
+                if validity
+                else f"{OP_KIND.get(f['op'], f['op'])} of {f['target']} {f['location']}"
+            )
+            nonfit.append(
+                NonFitRecord(
+                    run=run,
+                    CELEX=celex,
+                    chunk_id="",
+                    category=f["fact"],
+                    detector=f"{DETECTOR}:unanchored",
+                    quote="",
+                    anchored=False,
+                    article=f.get("article", ""),
+                    why=f"Cellar fact not tied to a sentence of the act: {why}.",
+                    text=f"{f['prop']}: {what}",
+                )
+            )
             continue
         st["anchored"] += 1
         q = s["text"]
         if validity:
             written = bool(f["date"]) and date_words(f["date"]) in q
-            stmt = {"construct": "validity", "kind": KIND_OF[f["kind"]], "applies_to": "act",
-                    "date": f["date"] if written else "",
-                    "date_expression": "" if written else date_expression(q, VALIDITY_RX[f["kind"]]),
-                    "location": f.get("article", ""), "cellar_date": f["date"]}
+            stmt = {
+                "construct": "validity",
+                "kind": KIND_OF[f["kind"]],
+                "applies_to": "act",
+                "date": f["date"] if written else "",
+                "date_expression": ""
+                if written
+                else date_expression(q, VALIDITY_RX[f["kind"]]),
+                "location": f.get("article", ""),
+                "cellar_date": f["date"],
+            }
             key = (s["chunk_id"], norm(q), "validity", stmt["kind"], "")
         else:
             kind = text_kind(q) or OP_KIND.get(f["op"], "")
             if not kind:
                 st["unanchored"] += 1
-                nonfit.append(NonFitRecord(run=run, CELEX=celex, chunk_id=s["chunk_id"], category="amendment",
-                                           detector=f"{DETECTOR}:no-kind", quote=q, anchored=True, article=s["article"],
-                                           why=f"Cellar operation {f['op']!r} is not an approved kind and the sentence "
-                                               "names no operation.", text=f"{f['prop']}: {f['target']} {f['location']}"))
+                nonfit.append(
+                    NonFitRecord(
+                        run=run,
+                        CELEX=celex,
+                        chunk_id=s["chunk_id"],
+                        category="amendment",
+                        detector=f"{DETECTOR}:no-kind",
+                        quote=q,
+                        anchored=True,
+                        article=s["article"],
+                        why=f"Cellar operation {f['op']!r} is not an approved kind and the sentence "
+                        "names no operation.",
+                        text=f"{f['prop']}: {f['target']} {f['location']}",
+                    )
+                )
                 continue
             st["op_differs"] += OP_KIND.get(f["op"]) != kind
-            stmt = {"construct": "amendment", "kind": kind, "applies_to": f["target"], "location": f["location"],
-                    "date": "", "cellar_date": f["date"], "cellar_operation": f["op"]}
+            stmt = {
+                "construct": "amendment",
+                "kind": kind,
+                "applies_to": f["target"],
+                "location": f["location"],
+                "date": "",
+                "cellar_date": f["date"],
+                "cellar_operation": f["op"],
+            }
             key = (s["chunk_id"], norm(q), "amendment", kind, f["target"])
-        if key in out:                                   # same instruction: merge locations and Cellar codes
+        if key in out:  # same instruction: merge locations and Cellar codes
             prev = out[key]
             for k in ("location", "cellar_operation", "cellar_date"):
-                vals = [v for v in (prev.get(k, "").split("; ") + [stmt.get(k, "")]) if v]
+                vals = [
+                    v for v in (prev.get(k, "").split("; ") + [stmt.get(k, "")]) if v
+                ]
                 prev[k] = "; ".join(dict.fromkeys(vals))
             continue
-        out[key] = {"chunk_id": s["chunk_id"], "CELEX": celex, **stmt, "quote": q, "article": s["article"],
-                    "source": SOURCE, "cellar_property": f["prop"]}
+        out[key] = {
+            "chunk_id": s["chunk_id"],
+            "CELEX": celex,
+            **stmt,
+            "quote": q,
+            "article": s["article"],
+            "source": SOURCE,
+            "cellar_property": f["prop"],
+        }
     for u in unmapped:
-        nonfit.append(NonFitRecord(run=run, CELEX=celex, chunk_id="", category=u["category"], detector="cellar-l2:no-term",
-                                   quote="", anchored=False, article=u.get("article", ""), why=u["why"],
-                                   text=f"{u['prop']} = {u.get('value') or u.get('date', '')}",
-                                   suggested_term=u.get("suggested", "")))
+        nonfit.append(
+            NonFitRecord(
+                run=run,
+                CELEX=celex,
+                chunk_id="",
+                category=u["category"],
+                detector="cellar-l2:no-term",
+                quote="",
+                anchored=False,
+                article=u.get("article", ""),
+                why=u["why"],
+                text=f"{u['prop']} = {u.get('value') or u.get('date', '')}",
+                suggested_term=u.get("suggested", ""),
+            )
+        )
     st["statements"] = len(out)
     return list(out.values()), nonfit, dict(st)
 
 
-def run_step(run: str, facts_dir: str | Path, out: str | Path | None = None, fetch: bool = False,
-             name: str = "") -> dict:
+def run_step(
+    run: str,
+    facts_dir: str | Path,
+    out: str | Path | None = None,
+    fetch: bool = False,
+    name: str = "",
+) -> dict:
     df = load_run(run, read_side_table=False)
     out = Path(out or run)
     stmts, nonfit, stats = [], [], {}
@@ -312,7 +445,9 @@ def run_step(run: str, facts_dir: str | Path, out: str | Path | None = None, fet
         if facts is None:
             stats[celex] = {"skipped": "no cached Cellar facts (run with --fetch)"}
             continue
-        s, n, st = statements_for_act(celex, list(zip(g.chunk_id, g.text)), facts, run=name)
+        s, n, st = statements_for_act(
+            celex, list(zip(g.chunk_id, g.text)), facts, run=name
+        )
         stmts += s
         nonfit += n
         stats[celex] = st
@@ -324,9 +459,16 @@ def run_step(run: str, facts_dir: str | Path, out: str | Path | None = None, fet
     tot = collections.Counter()
     for st in stats.values():
         tot.update({k: v for k, v in st.items() if isinstance(v, int)})
-    summary = {"run": str(run), "acts": len(stats), "total": dict(tot),
-               "by_construct": dict(collections.Counter(s["construct"] for s in stmts)), "per_act": stats}
-    (out / "statements_summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
+    summary = {
+        "run": str(run),
+        "acts": len(stats),
+        "total": dict(tot),
+        "by_construct": dict(collections.Counter(s["construct"] for s in stmts)),
+        "per_act": stats,
+    }
+    (out / "statements_summary.json").write_text(
+        json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8"
+    )
     return summary
 
 
@@ -334,13 +476,22 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("run")
     ap.add_argument("--facts-dir", required=True, help="cache of facts_<CELEX>.json")
-    ap.add_argument("--out", default=None, help="folder for statements.jsonl (default: the run folder)")
-    ap.add_argument("--fetch", action="store_true", help="pull missing acts from the public Cellar endpoint")
+    ap.add_argument(
+        "--out",
+        default=None,
+        help="folder for statements.jsonl (default: the run folder)",
+    )
+    ap.add_argument(
+        "--fetch",
+        action="store_true",
+        help="pull missing acts from the public Cellar endpoint",
+    )
     ap.add_argument("--name", default="", help="run name written into non-fit records")
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")
     s = run_step(a.run, a.facts_dir, a.out, a.fetch, a.name)
-    print(json.dumps({k: s[k] for k in ("acts", "total", "by_construct")}, indent=1))
+    shown = {k: s[k] for k in ("acts", "total", "by_construct")}
+    print(json.dumps(shown, indent=1))  # noqa: T201
     return 0
 
 

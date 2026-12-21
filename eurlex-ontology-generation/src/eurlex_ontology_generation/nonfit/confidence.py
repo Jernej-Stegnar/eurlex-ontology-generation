@@ -20,6 +20,7 @@ passed the automatic check, the case's category is the card's category, the card
     uv run python -m eurlex_ontology_generation.nonfit.confidence <cards dir> --facts-dir DIR --source DIR [--fetch]
 writes ``cellar_anchors.json`` (the anchored Cellar statements per act) into the cards folder; $0, no LLM.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -28,8 +29,12 @@ import re
 import sys
 from pathlib import Path
 
+from ..ontology_build.cellar_fetch import cached_facts
+from .statements import statements_for_act
+
 TEXT_CUE_MIN = 2
-NOT_INDEPENDENT = ("gold", "cellar")          # detector name prefixes that come from the reference or from Cellar
+# detector name prefixes that come from the reference or from Cellar
+NOT_INDEPENDENT = ("gold", "cellar")
 CELLAR_CATEGORIES = ("validity", "amendment")
 ANCHORS_FILE = "cellar_anchors.json"
 _WORD = re.compile(r"\w+", re.U)
@@ -63,7 +68,10 @@ def cellar_agrees(case, anchors: dict[str, list[dict]]) -> bool | None:
     stmts = anchors.get(case.CELEX)
     if stmts is None:
         return None
-    return any(s.get("construct") == case.category and overlaps(case.quote, s.get("quote", "")) for s in stmts)
+    return any(
+        s.get("construct") == case.category and overlaps(case.quote, s.get("quote", ""))
+        for s in stmts
+    )
 
 
 def gates(case, card, status: str) -> list[str]:
@@ -88,31 +96,44 @@ def score(case, anchors: dict[str, list[dict]]) -> dict:
     text_ok = len(cues) >= TEXT_CUE_MIN
     cel = cellar_agrees(case, anchors)
     s = int(text_ok) + int(bool(cel))
-    return {"score": s, "band": f"s{s}", "text": {"agrees": text_ok, "detectors": cues}, "cellar": cel,
-            "votes": sum((case.category_votes or {}).values()), "runs": len(case.runs or [])}
+    return {
+        "score": s,
+        "band": f"s{s}",
+        "text": {"agrees": text_ok, "detectors": cues},
+        "cellar": cel,
+        "votes": sum((case.category_votes or {}).values()),
+        "runs": len(case.runs or []),
+    }
 
 
 def family_line(sc: dict) -> str:
     """One readable line: which families agree."""
-    parts = [f"detectors {'agree' if sc['text']['agrees'] else 'weak'} ({len(sc['text']['detectors'])})"]
+    parts = [
+        f"detectors {'agree' if sc['text']['agrees'] else 'weak'} ({len(sc['text']['detectors'])})"
+    ]
     if sc["cellar"] is not None:
         parts.append("Cellar agrees" if sc["cellar"] else "Cellar silent")
     return f"score {sc['score']} · " + " · ".join(parts)
 
 
 # ------------------------------------------------------------------ anchors: built once per cards folder
-def build_anchors(acts: list[str], source_dir: str | Path, facts_dir: str | Path, fetch: bool = False) -> dict:
+def build_anchors(
+    acts: list[str], source_dir: str | Path, facts_dir: str | Path, fetch: bool = False
+) -> dict:
     """{CELEX: [statement, ...]} from the act's official text as one chunk; acts without facts are left out."""
-    from ..ontology_build.cellar_fetch import cached_facts
-    from .statements import statements_for_act
     out = {}
     for celex in sorted(set(acts)):
         src = Path(source_dir) / f"{celex}.txt"
         facts = cached_facts(celex, facts_dir, fetch=fetch)
         if facts is None or not src.exists():
             continue
-        stmts, _, _ = statements_for_act(celex, [(f"{celex}-full", src.read_text(encoding="utf-8"))], facts)
-        out[celex] = [{k: s[k] for k in ("construct", "kind", "quote", "article") if k in s} for s in stmts]
+        stmts, _, _ = statements_for_act(
+            celex, [(f"{celex}-full", src.read_text(encoding="utf-8"))], facts
+        )
+        out[celex] = [
+            {k: s[k] for k in ("construct", "kind", "quote", "article") if k in s}
+            for s in stmts
+        ]
     return out
 
 
@@ -122,18 +143,30 @@ def load_anchors(folder: str | Path) -> dict[str, list[dict]]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Write cellar_anchors.json into a cards folder (T25, $0).")
+    ap = argparse.ArgumentParser(
+        description="Write cellar_anchors.json into a cards folder (T25, $0)."
+    )
     ap.add_argument("cards_dir")
     ap.add_argument("--facts-dir", required=True)
-    ap.add_argument("--source", required=True, help="folder of <CELEX>.txt official texts")
+    ap.add_argument(
+        "--source", required=True, help="folder of <CELEX>.txt official texts"
+    )
     ap.add_argument("--fetch", action="store_true")
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")
     folder = Path(a.cards_dir)
-    acts = [json.loads(x)["CELEX"] for x in (folder / "cases.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    acts = [
+        json.loads(x)["CELEX"]
+        for x in (folder / "cases.jsonl").read_text(encoding="utf-8").splitlines()
+        if x.strip()
+    ]
     anchors = build_anchors(acts, a.source, a.facts_dir, a.fetch)
-    (folder / ANCHORS_FILE).write_text(json.dumps(anchors, indent=1, ensure_ascii=False), encoding="utf-8")
-    print(json.dumps({"acts": len(anchors), "statements": sum(len(v) for v in anchors.values())}))
+    (folder / ANCHORS_FILE).write_text(
+        json.dumps(anchors, indent=1, ensure_ascii=False), encoding="utf-8"
+    )
+    n_statements = sum(len(v) for v in anchors.values())
+    summary = json.dumps({"acts": len(anchors), "statements": n_statements})
+    print(summary)  # noqa: T201
     return 0
 
 

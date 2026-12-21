@@ -5,6 +5,7 @@ and writes decisions.jsonl next to them.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from .cards import Card, read_cards
 from .cases import Case, read_cases
+from .confidence import gates, score
 from .decisions import CardState, card_states, merged_cases, read
 
 EURLEX = "https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:{celex}"
@@ -502,13 +504,11 @@ AUDIT_EVERY = 10            # 1 in 10 cases of a trusted band is held back and a
 
 def is_audit(case_id: str) -> bool:
     """Deterministic 1-in-``AUDIT_EVERY`` pick, by case id (same case, same answer on every load)."""
-    import hashlib
     return int(hashlib.sha1(case_id.encode("utf-8")).hexdigest(), 16) % AUDIT_EVERY == 0
 
 
 def case_band(bundle: Bundle, card: Card, case_id: str, status: str, anchors: dict) -> dict:
     """{band, score, gates} of a case on a card: band None when a gate fails (never auto-accepted)."""
-    from .confidence import gates, score
     case = bundle.cases.get(case_id)
     failed = gates(case, card, status)
     if failed:
