@@ -1,7 +1,7 @@
 """T17 item 4: pass/fail check of a pipeline-built graph, and its report.
 
     uv run python -m eurlex_ontology_generation.ontology_build.graph_check --build <build folder> \
-        --sources <gold source folder> [<more>] [--no-reasoner]
+        --sources <gold source folder> [<more>] [--no-reasoner] [--floors <floors.json>]
 
 Exit 0 only when all of these hold (exit 1 otherwise, 2 when the check cannot run):
 1. the accepted layers (L0-L3 files named in the build manifest) are byte-identical to what the build read;
@@ -11,11 +11,14 @@ Exit 0 only when all of these hold (exit 1 otherwise, 2 when the check cannot ru
    source text;
 4. SHACL (project + extension shapes) on accepted + pipeline has no violation that accepted alone lacks
    (the known list is the accepted layers' own violations);
-5. HermiT finds accepted + pipeline consistent.
+5. HermiT finds accepted + pipeline consistent;
+6. only with ``--floors``: the totals reach the floors in the JSON file, any of
+   ``{"min_rule_rows_with_graph_node_pct": 70, "max_rules_dropped_quote_pct": 10}`` (percent). The values
+   are Jernej's to set; without the flag no floor is checked.
 
 Writes ``<build>/graph_report.json``: the result of each check, and per act and node type the nodes kept,
 the pipeline nodes dropped for a missing or unfound quote, and the gold rows with a matching pipeline node
-(from the judge verdicts named in the manifest). There are no floors yet (Jernej: report first).
+(from the judge verdicts named in the manifest).
 
 Limit: a verbatim quote proves that a node is grounded in the act, not that it is right; rightness rests on
 the scorer's agreement numbers.
@@ -48,6 +51,11 @@ RULE_TYPES = {
 }
 RULE_LINKS = (ODRL.permission, ODRL.prohibition, ODRL.obligation)
 QUOTE_REASONS = ("no quote", "quote not found in the act text")
+# floor name -> (totals key, True when the floor is a minimum)
+FLOORS = {
+    "min_rule_rows_with_graph_node_pct": ("agreement_rule_rows_graph", True),
+    "max_rules_dropped_quote_pct": ("rules_dropped_quote_share", False),
+}
 
 
 class CheckError(Exception):
@@ -197,6 +205,37 @@ def check_shacl(accepted: Graph, pipe: Graph, base_iri: str) -> tuple[list[str],
     }
 
 
+def load_floors(path: Path) -> dict[str, float]:
+    """Floors from a JSON file; an unknown name or a non-number cannot be checked (CheckError)."""
+    floors = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(floors, dict) or not floors:
+        raise CheckError(f"floors file {path} must be a non-empty JSON object")
+    unknown = sorted(set(floors) - set(FLOORS))
+    if unknown:
+        raise CheckError(f"unknown floors {unknown}; known: {sorted(FLOORS)}")
+    bad = sorted(k for k, v in floors.items() if not isinstance(v, (int, float)))
+    if bad:
+        raise CheckError(f"floors {bad} are not numbers")
+    return floors
+
+
+def check_floors(tot: dict, floors: dict[str, float]) -> list[str]:
+    """One problem per floor the totals miss; a floor whose measure is absent cannot be checked."""
+    out = []
+    for name, want in sorted(floors.items()):
+        key, is_min = FLOORS[name]
+        share = tot.get(key)
+        if share is None:
+            raise CheckError(
+                f"floor {name} needs totals[{key}], which this build lacks"
+            )
+        got = 100 * share
+        if (got < want) if is_min else (got > want):
+            sign = ">=" if is_min else "<="
+            out.append(f"{name}: {got:.1f}% misses the floor {sign} {want:g}%")
+    return out
+
+
 # ------------------------------------------------------------------------------------------- report
 def gold_counts(manifest: dict, sources: list[Path]) -> dict[str, dict]:
     """Per act: gold rows, gold rows matched by any pipeline rule (judge verdicts), and by a kept graph node."""
@@ -321,7 +360,12 @@ def totals(acts: dict) -> dict:
 
 
 # --------------------------------------------------------------------------------------------- main
-def run_check(build: Path, sources: list[Path], reasoner: bool = True) -> dict:
+def run_check(
+    build: Path,
+    sources: list[Path],
+    reasoner: bool = True,
+    floors: dict[str, float] | None = None,
+) -> dict:
     manifest, pipe = load_build(build)
     base_iri = manifest.get("base_iri") or DEFAULT_BASE_IRI
     eo = namespaces(base_iri)["eo"]
@@ -343,6 +387,9 @@ def run_check(build: Path, sources: list[Path], reasoner: bool = True) -> dict:
             else ["HermiT: accepted + pipeline is not consistent"]
         )
     acts = per_act_report(manifest, kept, gold_counts(manifest, sources))
+    tot = totals(acts)
+    if floors:
+        problems["floors"] = check_floors(tot, floors)
     report = {
         "build": str(build),
         "run": manifest["run"],
@@ -358,11 +405,12 @@ def run_check(build: Path, sources: list[Path], reasoner: bool = True) -> dict:
             if k in ("available", "consistent", "skipped")
         },
         "triples": {"accepted": len(accepted), "pipeline": len(pipe)},
-        "totals": totals(acts),
+        "totals": tot,
+        "floors": floors or {},
         "acts": acts,
         "entity_conflicts": len(manifest.get("entity_conflicts") or []),
         "limit": "A verbatim quote proves a node is grounded in the act, not that it is right; rightness rests on "
-        "the scorer agreement numbers. No floors are set yet.",
+        "the scorer agreement numbers. Floors are checked only when --floors is given.",
     }
     (Path(build) / REPORT).write_text(
         json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8"
@@ -381,12 +429,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--no-reasoner", action="store_true", help="skip HermiT (never for a proof)"
     )
+    ap.add_argument(
+        "--floors", default=None, help="JSON file of floors to check (percent)"
+    )
     a = ap.parse_args(argv)
     try:
         rep = run_check(
-            Path(a.build), [Path(s) for s in a.sources], reasoner=not a.no_reasoner
+            Path(a.build),
+            [Path(s) for s in a.sources],
+            reasoner=not a.no_reasoner,
+            floors=load_floors(Path(a.floors)) if a.floors else None,
         )
-    except (CheckError, FileNotFoundError) as e:
+    except (CheckError, FileNotFoundError, json.JSONDecodeError) as e:
         _say(f"graph_check could not run: {e}")
         return 2
     for name, c in rep["checks"].items():
