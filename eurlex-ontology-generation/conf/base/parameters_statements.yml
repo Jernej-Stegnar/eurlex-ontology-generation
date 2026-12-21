@@ -10,6 +10,12 @@
 # public and cached per act (the driver's CELLAR_CACHE folder).
 # Measured (2026-12-09, 12 dev acts): hard cases found with statement credit 67.1 -> 82.9%.
 # fetch: pull acts missing from the cache from the public Cellar SPARQL endpoint.
+# from_text: also write statements from the act text itself (nonfit/text_statements.py): one per
+# amending instruction or numbered point with an article / annex, one per dated validity sentence,
+# where no Cellar statement holds the sentence. Off: measured 2026-12-21 below its bars (tuning
+# +3 credited rows against +4; 1 operation the gold graph contradicts; results/eval/
+# t16-text-statements-2026-12-21.md).
 statements:
   enabled: true
   fetch: true
+  from_text: false

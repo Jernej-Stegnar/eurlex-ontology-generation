@@ -24,6 +24,7 @@ from kedro.config import OmegaConfigLoader
 
 from .statements import run_step
 from .statements_rdf import write_rdf
+from .text_statements import append_text_statements
 
 
 def load_settings(project: str | Path, env: str = "") -> dict:
@@ -37,12 +38,18 @@ def load_settings(project: str | Path, env: str = "") -> dict:
     return dict(loader["parameters"].get("statements") or {})
 
 
-def run_wired(run: str | Path, facts_dir: str | Path, fetch: bool) -> dict:
-    """Side table + RDF candidates in the run folder; returns the summary."""
+def run_wired(
+    run: str | Path, facts_dir: str | Path, fetch: bool, from_text: bool = False
+) -> dict:
+    """Side table + RDF candidates in the run folder; returns the summary. ``from_text``
+    (``statements.from_text``) adds the act-text statements after the Cellar ones."""
     run = Path(run)
     summary = run_step(str(run), facts_dir, run, fetch=fetch, name=run.name)
+    if from_text:
+        summary["from_text"] = append_text_statements(run, run)
     rdf = write_rdf(run / "statements.jsonl", run / "statements.ttl")
-    out = {k: summary[k] for k in ("acts", "total", "by_construct")}
+    keys = ("acts", "total", "by_construct", "from_text")
+    out = {k: summary[k] for k in keys if k in summary}
     out["rdf"] = rdf
     return out
 
@@ -63,7 +70,8 @@ def main(argv: list[str] | None = None) -> int:
         _say("statements.enabled is off: no statements written")
         return 0
     Path(a.facts_dir).mkdir(parents=True, exist_ok=True)
-    _say(json.dumps(run_wired(a.run, a.facts_dir, bool(params.get("fetch"))), indent=1))
+    fetch, from_text = bool(params.get("fetch")), bool(params.get("from_text"))
+    _say(json.dumps(run_wired(a.run, a.facts_dir, fetch, from_text), indent=1))
     return 0
 
 

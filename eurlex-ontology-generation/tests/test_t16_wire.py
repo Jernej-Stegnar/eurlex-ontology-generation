@@ -194,7 +194,11 @@ def test_api_env_carries_the_switch(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", [*argv, "--model", "claude-sonnet-5-5"])
     runpy.run_path(str(ROOT / "scripts" / "make_api_env.py"), run_name="__main__")
     assert (project / "conf" / "api_claude" / "parameters_statements.yml").is_file()
-    assert WS.load_settings(project, "api_claude") == {"enabled": True, "fetch": True}
+    assert WS.load_settings(project, "api_claude") == {
+        "enabled": True,
+        "fetch": True,
+        "from_text": False,
+    }
 
 
 def test_driver_runs_the_step_after_repair_and_on_the_archived_run():
