@@ -14,6 +14,16 @@
 postpass:
   repair: true
 
+  # exceptions: after the repair, link each exception rule to the rule it overrides (T5 model,
+  # eo:overrides; postpass/relations.py), placing rules by their verbatim quote. Rules are not
+  # changed; the links go to <run folder>/postpass/exception_links.csv, which
+  # ontology_build.pipeline_graph reads with --exceptions. Off until measured on more than the
+  # 14 reachable dev links (2026-12-21, T28 dev: precision 10/16, recall 7/14, about $0.10).
+  exceptions: false
+  # Ollama base URL of the all-minilm embedder that proposes candidate targets ('' = same
+  # paragraph only).
+  exceptions_embed_url: ""
+
   model: gemma3:4b
 
   # Backend profile from conf/base/globals.yml, as for the other steps.

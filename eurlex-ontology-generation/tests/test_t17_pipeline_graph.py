@@ -220,6 +220,38 @@ def test_meta_model_names_never_become_entities(world):
     assert m["counts"][CELEX]["target_not_written_meta_model_name"] == 1
 
 
+def test_exception_links_become_eo_overrides_between_kept_rules_only(world):
+    _build(world, _good_chunk())
+    assert (None, EO.overrides, None) not in Graph().parse(world["out"] / f"{CELEX}.ttl")
+    links = world["out"].parent / "exception_links.csv"
+    links.write_text(
+        "source,target,relation,how,reason\n"
+        f"{CELEX}_0#0,{CELEX}_0#1,overrides,adjudicate,x\n"  # both kept
+        f"{CELEX}_0#0,{CELEX}_0#2,overrides,adjudicate,x\n",  # target dropped (no quote)
+        encoding="utf-8",
+    )
+    m = PG.write_build(
+        [_good_chunk()],
+        world["out"],
+        world["sources"],
+        verdicts=world["verdicts"],
+        accepted=world["accepted"],
+        exceptions=links,
+    )
+    counts = m["counts"][CELEX]
+    assert counts["exceptions_written"] == 1
+    assert counts["exceptions_not_written_end_not_in_graph"] == 1
+    g = Graph().parse(world["out"] / f"{CELEX}.ttl")
+    pol = PG.PipelineGraphBuilder().pol
+    assert (
+        pol[f"pipeline/rule/{CELEX}_0-0"],
+        EO.overrides,
+        pol[f"pipeline/rule/{CELEX}_0-1"],
+    ) in g
+    assert (pol[f"pipeline/act/{CELEX}"], ODRL.conflict, EO.priority) in g
+    assert _check(world, reasoner=True) == 0
+
+
 # ------------------------------------------------------------------------------------------ graph_check
 def test_graph_check_passes_and_reports(world):
     _build(world, _good_chunk())

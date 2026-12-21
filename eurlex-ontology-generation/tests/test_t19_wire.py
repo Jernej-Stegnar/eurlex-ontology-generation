@@ -242,6 +242,24 @@ def test_on_repairs_where_the_scorer_and_the_merge_read(tmp_path, model):
     assert set(pd.read_csv(report / "verify_rules.csv").chunk_id) == everything
 
 
+def test_exceptions_are_off_by_default_and_on_they_only_write_a_links_report(
+    tmp_path, model
+):
+    assert W._switches({"repair": True}) == {
+        "repair": True,
+        "exceptions": False,
+        "embed_url": "",
+    }
+    project = _project(tmp_path, OFF.replace("repair: false", "repair: false\n  exceptions: true"))
+    before = _digest(project / "data")
+    report = tmp_path / "run" / "postpass"
+    assert W.main(["--project", str(project), "--report", str(report)]) == 0
+    assert _digest(project / "data") == before and model == []  # rules untouched, no repair
+    links = pd.read_csv(report / "exception_links.csv")
+    assert list(links.columns) == ["source", "target", "relation", "how", "reason"]
+    assert json.loads((report / "exceptions.json").read_text(encoding="utf-8"))["rules"] == 6
+
+
 def test_spend_cap_stops_before_anything_is_written(tmp_path, model, monkeypatch):
     project = _project(tmp_path)
     before = _digest(project / "data")

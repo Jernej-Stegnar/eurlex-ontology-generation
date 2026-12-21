@@ -23,6 +23,7 @@ verdicts of the run, so that ``graph_check`` can test the build on its own.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import re
@@ -406,6 +407,25 @@ class PipelineGraphBuilder:
                 {"celex": celex, "rid": rid, "node_type": k, "node": str(node)}
             )
 
+    # ------------------------------------------------------------ exceptions
+    def add_exceptions(self, links: list[dict]) -> None:
+        """``eo:overrides`` between two kept rules of one act (exception -> general rule, T5 model), from the
+        exception post-pass (postpass/relations.py; columns source, target = rule ids). The policy then
+        declares ``odrl:conflict eo:priority``, as the gold layer does. A link with an end not in the graph
+        is counted, not written."""
+        node_of = {(k["celex"], k["rid"]): URIRef(k["node"]) for k in self.kept}
+        for lk in links:
+            src, tgt = str(lk.get("source") or ""), str(lk.get("target") or "")
+            celex = src.split("_", 1)[0]
+            a, b = node_of.get((celex, src)), node_of.get((celex, tgt))
+            if a is None or b is None or a == b:
+                self.counts[celex]["exceptions_not_written_end_not_in_graph"] += 1
+                continue
+            g = self.graph(celex)
+            g.add((a, self.eo.overrides, b))
+            g.add((self._policy(g, celex), ODRL.conflict, self.eo.priority))
+            self.counts[celex]["exceptions_written"] += 1
+
     # ------------------------------------------------------------ statements
     def add_statements(self, statements: Graph, texts_norm: dict[str, str]) -> None:
         """Copy each Cellar statement node of a built act, when its quote is verbatim in the act text."""
@@ -461,6 +481,7 @@ def build(  # noqa: PLR0913
     final: str = "latest",
     acts: list[str] | None = None,
     base_iri: str = DEFAULT_BASE_IRI,
+    exceptions: Path | None = None,
 ) -> dict:
     """Write ``<out>/<CELEX>.ttl`` per act and ``<out>/build_manifest.json``; return the manifest."""
     chunks = [c for c in load_run(run, final) if not acts or c.celex in acts]
@@ -473,7 +494,14 @@ def build(  # noqa: PLR0913
         accepted,
         {"run": str(run), "final": final},
         base_iri,
+        exceptions,
     )
+
+
+def read_links(path: Path) -> list[dict]:
+    """Rows of the exception post-pass's links CSV (source, target, relation, how, reason)."""
+    with Path(path).open(encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
 
 
 def write_build(  # noqa: PLR0913
@@ -485,6 +513,7 @@ def write_build(  # noqa: PLR0913
     accepted: Path = DEFAULT_ACCEPTED,
     about: dict | None = None,
     base_iri: str = DEFAULT_BASE_IRI,
+    exceptions: Path | None = None,
 ) -> dict:
     """The build of ``chunks`` (final ontologies of one run); see ``build``."""
     out = Path(out)
@@ -507,6 +536,8 @@ def write_build(  # noqa: PLR0913
     b = PipelineGraphBuilder(base_iri)
     for c in chunks:
         b.add_chunk(c, texts_norm[c.celex], texts[c.celex])
+    if exceptions:
+        b.add_exceptions(read_links(exceptions))
     if statements:
         b.add_statements(Graph().parse(statements), texts_norm)
     files = {}
@@ -519,6 +550,7 @@ def write_build(  # noqa: PLR0913
         "final": "",
         **(about or {}),
         "statements": str(statements or ""),
+        "exceptions": str(exceptions or ""),
         "verdicts": str(verdicts or ""),
         "sources": [str(s) for s in sources],
         "accepted_dir": str(accepted),
@@ -562,6 +594,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--final", default="latest", choices=("latest", "scorer"))
     ap.add_argument("--acts", nargs="*", default=None, help="only these CELEX ids")
+    ap.add_argument(
+        "--exceptions",
+        default="",
+        help="exception links CSV of the post-pass (<run>/postpass/exception_links.csv)",
+    )
     a = ap.parse_args(argv)
     m = build(
         Path(a.run),
@@ -572,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(a.accepted),
         a.final,
         a.acts,
+        exceptions=Path(a.exceptions) if a.exceptions else None,
     )
     total = Counter()
     for c in m["counts"].values():

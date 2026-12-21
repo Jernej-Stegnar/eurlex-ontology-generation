@@ -115,6 +115,8 @@ done
 # Post-step: verify + repair of omitted conditions on each chunk's final ontology, in place, so the
 # merge and the archive below get the repaired rules. Switch: postpass.repair in the env's
 # parameters_postpass.yml (off: nothing is touched). Reports go to the run folder's postpass/.
+# With postpass.exceptions (off by default) it also writes postpass/exception_links.csv, the input of
+# ontology_build.pipeline_graph --exceptions; rules are not changed by it.
 echo "[$(date -Is)] post-step: verify + repair (postpass.repair)"
 uv run --no-sync python -m eurlex_ontology_generation.postpass.wired \
   --project . --env "${ENV_NAME:-local}" --report "$OUT/postpass" \

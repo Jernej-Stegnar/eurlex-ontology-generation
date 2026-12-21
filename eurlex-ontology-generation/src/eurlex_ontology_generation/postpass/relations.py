@@ -50,6 +50,8 @@ STOP = {"the", "of", "a", "an", "and", "or", "to", "in", "on", "for", "by", "be"
         "this", "is", "are", "as", "at", "from", "its", "their", "which", "any", "all", "not"}
 MAX_CANDIDATES = 8
 SIM_TOP = 5
+QUOTE_MIN = 20          # characters of a quote needed to place a rule by it
+QUOTE_HEAD_WORDS = 6    # a quote not found whole is looked up by its opening words
 
 
 @dataclass
@@ -93,6 +95,39 @@ def _chunk_no(cid: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _quote_at(text: str, quote: str) -> int:
+    """Offset of the rule's verbatim quote (``evidence``) in the chunk text, -1 when it is not there."""
+    words = quote.split()
+    if len(" ".join(words)) < QUOTE_MIN:
+        return -1
+    for part in (words, words[:QUOTE_HEAD_WORDS]):     # whole quote, else its opening words
+        m = re.search(r"\s+".join(map(re.escape, part)), text)
+        if m:
+            return m.start()
+    return -1
+
+
+def _spot(r: dict, text: str, sents: list[tuple[int, str]]) -> tuple[str, int, str]:
+    """(sentence, its offset, the chapeau before it if that ends with ':') of rule ``r`` in its chunk.
+
+    A rule with a verbatim quote is placed where the quote stands, and the quote is its sentence (2026-12-21,
+    chain item 20); a rule without one falls back to the chunk sentence sharing most words with it."""
+    quote = str(r.get("evidence") or "").strip()
+    pos = _quote_at(text, quote) if quote else -1
+    if pos >= 0:
+        idx = max((j for j, (start, _s) in enumerate(sents) if start <= pos), default=0)
+        prev = sents[idx - 1][1] if idx and sents[idx - 1][1].rstrip().endswith(":") else ""
+        return " ".join(quote.split()), pos, prev
+    rw = _words(" ".join(str(r.get(k, "")) for k in ("action_label", "action_object", "asset", "party")))
+    best, best_pos, score, prev = "", 0, -1, ""
+    for j, (start, s) in enumerate(sents):
+        sc = len(rw & _words(s))
+        if sc > score:
+            best, best_pos, score = s, start, sc
+            prev = sents[j - 1][1] if j and sents[j - 1][1].rstrip().endswith(":") else ""
+    return best, best_pos, prev
+
+
 def locate_act(chunks: list[Chunk]) -> list[Located]:
     out = []
     article, para = "", ""
@@ -117,13 +152,7 @@ def locate_act(chunks: list[Chunk]) -> list[Located]:
             return art, par
 
         for n, kind, _i, r in iter_rules(c.ontology):
-            rw = _words(" ".join(str(r.get(k, "")) for k in ("action_label", "action_object", "asset", "party")))
-            best, best_pos, score, prev = "", 0, -1, ""
-            for j, (start, s) in enumerate(sents):
-                sc = len(rw & _words(s))
-                if sc > score:
-                    best, best_pos, score = s, start, sc
-                    prev = sents[j - 1][1] if j and sents[j - 1][1].rstrip().endswith(":") else ""
+            best, best_pos, prev = _spot(r, text, sents)
             art, par = position(best_pos, article, para)
             # a point "(a) ..." inherits the marker and citations of its chapeau ("Paragraph 1 shall not apply where:")
             window = f"{prev} {best}".strip()

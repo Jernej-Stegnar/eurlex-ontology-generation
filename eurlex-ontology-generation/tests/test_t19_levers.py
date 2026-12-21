@@ -201,6 +201,20 @@ def test_relations_locate_derive_adjudicate_and_metric(tmp_path, monkeypatch):
     assert L.shacl_check(rep)["conforms_without_violations"]
 
 
+def test_relations_place_a_rule_by_its_verbatim_quote_before_word_overlap():
+    # the labels share words with Article 2's sentence; the quote stands in Article 3
+    quoted = {**_rule("notify_measures", obj="the measures"),
+              "evidence": "By way of derogation from Article 2(1), Member States may postpone the notification"}
+    o = _onto({"duties": [quoted, _rule("notify_measures", obj="the measures")]})
+    chunk = Chunk(f"{CELEX}_1", CELEX, TEXT3, o, "candidate")
+    by_rid = {x.rid: x for x in L.locate_act([chunk])}
+    q, plain = by_rid[f"{CELEX}_1#0"], by_rid[f"{CELEX}_1#1"]
+    assert (q.article, q.marker, q.sentence) == ("3", "by way of derogation", quoted["evidence"])
+    assert (plain.article, plain.paragraph, plain.marker) == ("2", "1", "")
+    assert L._quote_at(TEXT3, "not in the act at all, anywhere here") == -1
+    assert L._quote_at(TEXT3, "short") == -1
+
+
 def test_relations_audit_drops_self_and_reverse_links():
     x = L.Located("a#0", "a", CELEX, "permissions", {}, "x shall not apply", "1", "", "shall not apply")
     y = L.Located("a#1", "a", CELEX, "duties", {}, "y shall", "1", "", "")
