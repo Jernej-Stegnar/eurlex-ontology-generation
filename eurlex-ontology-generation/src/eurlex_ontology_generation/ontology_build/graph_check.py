@@ -213,7 +213,7 @@ def load_floors(path: Path) -> dict[str, float]:
     unknown = sorted(set(floors) - set(FLOORS))
     if unknown:
         raise CheckError(f"unknown floors {unknown}; known: {sorted(FLOORS)}")
-    bad = sorted(k for k, v in floors.items() if not isinstance(v, (int, float)))
+    bad = sorted(k for k, v in floors.items() if not isinstance(v, int | float))
     if bad:
         raise CheckError(f"floors {bad} are not numbers")
     return floors
