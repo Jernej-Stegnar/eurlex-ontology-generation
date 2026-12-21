@@ -257,7 +257,9 @@ def test_exceptions_are_off_by_default_and_on_they_only_write_a_links_report(
     assert _digest(project / "data") == before and model == []  # rules untouched, no repair
     links = pd.read_csv(report / "exception_links.csv")
     assert list(links.columns) == ["source", "target", "relation", "how", "reason"]
-    assert json.loads((report / "exceptions.json").read_text(encoding="utf-8"))["rules"] == 6
+    rules_in_run = sum(1 for c in load_run(project) for _ in iter_rules(c.ontology))
+    summary = json.loads((report / "exceptions.json").read_text(encoding="utf-8"))
+    assert summary["rules"] == rules_in_run
 
 
 def test_spend_cap_stops_before_anything_is_written(tmp_path, model, monkeypatch):
