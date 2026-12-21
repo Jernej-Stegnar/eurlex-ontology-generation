@@ -286,6 +286,38 @@ def test_a_new_statement_about_an_accepted_node_fails(world):
     assert not rep["checks"]["no_new_accepted_triples"]["passed"]
 
 
+APOS_TEXT = (
+    "Article 6\nThe Director shall ensure the execution of the Institute’s mission.\n"
+)
+
+
+def test_recover_quote_only_bridges_apostrophes():
+    want = "the Institute’s mission"
+    assert PG.recover_quote("the Institutes mission", APOS_TEXT) == want
+    assert PG.recover_quote("the Institute's mission", APOS_TEXT) == want
+    assert PG.recover_quote("the Institute mission", APOS_TEXT) is None  # word changed
+    assert PG.recover_quote("Institutes missions", APOS_TEXT) is None  # word changed
+    assert PG.recover_quote("stitutes mission", APOS_TEXT) is None  # not a whole word
+    assert PG.recover_quote("", APOS_TEXT) is None
+
+
+def test_a_quote_missing_an_apostrophe_is_kept_with_the_acts_wording(world):
+    (world["sources"][0] / f"{CELEX}.txt").write_text(
+        TEXT + APOS_TEXT, encoding="utf-8"
+    )
+    model = "The Director shall ensure the execution of the Institutes mission."
+    chunk = _chunk(duties=[_rule("Authority", "ensure", model)])
+    m = _build(world, chunk)
+    assert m["dropped"] == []
+    assert m["counts"][CELEX]["quotes_recovered_apostrophes"] == 1
+    g = Graph().parse(world["out"] / f"{CELEX}.ttl")
+    quotes = {str(q) for q in g.objects(None, EO.quote)}
+    assert (
+        "The Director shall ensure the execution of the Institute’s mission" in quotes
+    )
+    assert _check(world) == 0  # the stored quote is verbatim: the check is unchanged
+
+
 def test_no_manifest_means_the_check_cannot_run(tmp_path):
     assert (
         GC.main(["--build", str(tmp_path), "--sources", str(tmp_path), "--no-reasoner"])

@@ -102,6 +102,30 @@ def quote_problem(quote: str, act_text_norm: str) -> str | None:
     return None
 
 
+APOSTROPHES = "'‘’`´ʼ"
+
+
+def recover_quote(quote: str, act_text: str) -> str | None:
+    """The act's own wording of ``quote`` when the two differ only by apostrophes, else None.
+
+    The model sometimes drops an apostrophe when it copies a sentence ("the Institutes staff" for "the Institute’s
+    staff"); after normalisation that is "institutes" against "institute s", so the quote is not found although
+    every word is the act's. The span returned is cut from the act text itself, so it is verbatim and passes the
+    graph check's quote test unchanged. Words must match in order, with only spacing and punctuation between them.
+    """
+    tokens = norm(re.sub(f"[{APOSTROPHES}]", "", quote or "")).split()
+    if not tokens:
+        return None
+    apostrophe = f"[{APOSTROPHES}]?"
+    words = [apostrophe.join(re.escape(ch) for ch in t) for t in tokens]
+    rx = re.compile(
+        r"(?<![A-Za-z0-9])" + r"[^A-Za-z0-9%]+".join(words) + r"(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+    m = rx.search(act_text)
+    return m.group(0) if m else None
+
+
 class PipelineGraphBuilder:
     """Candidate graphs, one per act, from the final ontologies of one run."""
 
@@ -333,7 +357,23 @@ class PipelineGraphBuilder:
         g.add((node, self.eo.source, Literal(SOURCE)))
         g.add((node, self.eo.status, Literal(STATUS)))
 
-    def add_chunk(self, chunk: Chunk, act_text_norm: str) -> None:
+    @staticmethod
+    def _with_act_quote(
+        r: dict, act_text_norm: str, act_text: str, cnt: Counter
+    ) -> dict:
+        """``r``, or a copy whose quote is the act's own wording when the model's differs only by apostrophes."""
+        evidence = str(r.get("evidence") or "")
+        if not act_text or not quote_problem(evidence, act_text_norm):
+            return r
+        recovered = recover_quote(evidence, act_text)
+        if not recovered:
+            return r
+        cnt["quotes_recovered_apostrophes"] += 1
+        return {**r, "evidence": recovered}
+
+    def add_chunk(self, chunk: Chunk, act_text_norm: str, act_text: str = "") -> None:
+        """Write the chunk's rules; with ``act_text``, a quote that differs from the act only by apostrophes
+        is replaced by the act's own wording (``recover_quote``) and counted, instead of dropping the rule."""
         celex, onto = chunk.celex, chunk.ontology
         self.graph(celex)
         cnt = self.counts[celex]
@@ -341,9 +381,10 @@ class PipelineGraphBuilder:
             cnt["chunks_invalid"] += 1
             return
         self._remember_classes(celex, onto)
-        for n, kind, _i, r in iter_rules(onto):
+        for n, kind, _i, model_rule in iter_rules(onto):
             rid, k = f"{chunk.chunk_id}#{n}", KIND[kind]
             cnt[f"{k}_total"] += 1
+            r = self._with_act_quote(model_rule, act_text_norm, act_text, cnt)
             why = self.drop_reason(r, act_text_norm)
             if why:
                 cnt[f"{k}_dropped"] += 1
@@ -443,6 +484,7 @@ def write_build(  # noqa: PLR0913
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     accepted_sha = accepted_files(accepted)
+    texts: dict[str, str] = {}
     texts_norm: dict[str, str] = {}
     missing: list[str] = []
     for celex in sorted({c.celex for c in chunks}):
@@ -450,14 +492,15 @@ def write_build(  # noqa: PLR0913
         if src is None:
             missing.append(celex)
         else:
-            texts_norm[celex] = norm(src.read_text(encoding="utf-8"))
+            texts[celex] = src.read_text(encoding="utf-8")
+            texts_norm[celex] = norm(texts[celex])
     if missing:
         raise FileNotFoundError(
             f"no source text for {missing} in {[str(s) for s in sources]}"
         )
     b = PipelineGraphBuilder(base_iri)
     for c in chunks:
-        b.add_chunk(c, texts_norm[c.celex])
+        b.add_chunk(c, texts_norm[c.celex], texts[c.celex])
     if statements:
         b.add_statements(Graph().parse(statements), texts_norm)
     files = {}
