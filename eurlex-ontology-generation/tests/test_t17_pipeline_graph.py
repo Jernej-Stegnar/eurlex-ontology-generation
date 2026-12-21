@@ -162,7 +162,9 @@ def test_builder_keeps_only_rules_with_a_verbatim_quote(world):
     )  # upper classes only
 
 
-def test_assignee_must_be_a_party_and_unknown_parties_get_the_role_default(world):
+def test_a_non_party_subject_is_kept_as_text_without_assignee_and_unknown_parties_get_the_role_default(
+    world,
+):
     chunk = _chunk(
         duties=[
             _rule(
@@ -178,10 +180,29 @@ def test_assignee_must_be_a_party_and_unknown_parties_get_the_role_default(world
         ]
     )
     m = _build(world, chunk)
-    assert [d["why"] for d in m["dropped"]] == ["assignee is typed as a non-party"]
+    assert m["dropped"] == []
+    assert m["counts"][CELEX]["assignee_not_written_non_party"] == 1
     g = Graph().parse(world["out"] / f"{CELEX}.ttl")
     sec = PG.PipelineGraphBuilder().ent_iri("Secretariat")
     assert g.value(sec, EO.coreType) == Literal("Party")
+    thing = [n for n in g.subjects(EO.assigneeText, Literal("Website"))]
+    assert len(thing) == 1 and g.value(thing[0], ODRL.assignee) is None
+    # the shapes accept it (warning only), so the check passes
+    assert _check(world, reasoner=True) == 0
+
+
+def test_a_pipeline_rule_with_neither_assignee_nor_subject_text_fails_shacl(world):
+    _build(world, _good_chunk())
+    ttl = world["out"] / f"{CELEX}.ttl"
+    g = Graph().parse(ttl)
+    for node in list(g.subjects(EO.source, Literal("pipeline"))):
+        if (node, RDF.type, ODRL.Duty) in g:
+            g.remove((node, ODRL.assignee, None))
+            g.remove((node, EO.assigneeText, None))
+    g.serialize(ttl, format="turtle")
+    assert _check(world) == 1
+    rep = json.loads((world["out"] / GC.REPORT).read_text(encoding="utf-8"))
+    assert not rep["checks"]["shacl"]["passed"]
 
 
 def test_meta_model_names_never_become_entities(world):

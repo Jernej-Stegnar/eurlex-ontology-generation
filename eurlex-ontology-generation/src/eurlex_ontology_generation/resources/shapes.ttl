@@ -170,6 +170,8 @@ eosh:RuleShape
   # A missing assignee is a violation, except for a gold rule whose gold row says the text names no bearer
   # ("unspecified" or empty): that is a true statement about the act and is reported as a warning in
   # eosh:RuleQualityShape (Jernej, 2026-11-28). Pipeline and agent output never carry eo:source "gold".
+  # Same for a pipeline rule whose subject is a thing, not a party (the act names no bearer): it keeps
+  # the subject as eo:assigneeText and is reported as a warning (Jernej, 2026-12-21).
   sh:sparql [
     a sh:SPARQLConstraint ;
     sh:message "A rule needs an odrl:assignee (the party holding the permission, prohibition or duty)." ;
@@ -181,6 +183,7 @@ eosh:RuleShape
           $this eo:source "gold" .
           FILTER NOT EXISTS { $this eo:assigneeText ?t . FILTER (LCASE(STR(?t)) != "unspecified") }
         }
+        FILTER NOT EXISTS { $this eo:source "pipeline" ; eo:assigneeText ?t2 }
       }""" ] ;
   sh:property [
     sh:path odrl:target ; sh:maxCount 1 ;
@@ -210,6 +213,15 @@ eosh:RuleQualityShape
         $this eo:source "gold" .
         FILTER NOT EXISTS { $this odrl:assignee ?p }
         FILTER NOT EXISTS { $this eo:assigneeText ?t . FILTER (LCASE(STR(?t)) != "unspecified") }
+      }""" ] ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "Pipeline rule without odrl:assignee: its subject is not a party (kept as eo:assigneeText)." ;
+    sh:prefixes eosh: ;
+    sh:select """
+      SELECT $this WHERE {
+        $this eo:source "pipeline" ; eo:assigneeText ?t .
+        FILTER NOT EXISTS { $this odrl:assignee ?p }
       }""" ] ;
   sh:sparql [
     a sh:SPARQLConstraint ;

@@ -301,8 +301,6 @@ class PipelineGraphBuilder:
             return why
         if not party:
             return "no assignee"
-        if self.role_entity(party, "Party") != "Party":
-            return "assignee is typed as a non-party"
         if self.meta_model_name(party):
             return "assignee name is an ODRL meta-model term"
         return None
@@ -322,6 +320,14 @@ class PipelineGraphBuilder:
         )
         g.add((node, ODRL.action, a))
 
+    def _assignee(self, g: Graph, node: URIRef, party: str, cnt: Counter) -> None:
+        """odrl:assignee for a party; a subject typed as a thing (the act names no bearer, e.g. a passive
+        "each consignment shall be accompanied by ...") is kept only as eo:assigneeText (Jernej 2026-12-21)."""
+        if self.role_entity(party, "Party") == "Party":
+            g.add((node, ODRL.assignee, self._type_entity(g, party)))
+        else:
+            cnt["assignee_not_written_non_party"] += 1
+
     def _target(self, g: Graph, node: URIRef, asset: str, cnt: Counter) -> None:
         if not asset:
             return
@@ -340,7 +346,7 @@ class PipelineGraphBuilder:
         g.add((self._policy(g, celex), RULE_LINK[kind], node))
         g.add((node, RDF.type, RULE_CLASS[kind]))
         self._action(g, node, str(r.get("action") or "").strip())
-        g.add((node, ODRL.assignee, self._type_entity(g, party)))
+        self._assignee(g, node, party, cnt)
         self._target(g, node, str(r.get("asset") or "").strip(), cnt)
         self._constraints(g, node, r.get("constraints") or [])
         texts = (
