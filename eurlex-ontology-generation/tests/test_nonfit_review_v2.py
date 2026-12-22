@@ -10,10 +10,11 @@ import pytest
 from eurlex_ontology_generation.nonfit.cases import Case, write_cases
 from eurlex_ontology_generation.nonfit.catalog import build_catalog, load_catalog
 from eurlex_ontology_generation.nonfit.decisions import (
-    DecisionError, append, card_states, make_decision, merge_target, merged_cases, read)
+    DecisionError, append, card_states, is_agent, make_decision, merge_target, merged_cases, read)
 from eurlex_ontology_generation.nonfit.review import (
-    Bundle, case_rows, decision_summary, duplicate_check, extracted_lines, gold_line, load_bundle, merge_candidates,
-    merge_effect, rule_line)
+    Bundle, agreement, case_rows, decision_summary, duplicate_check, extracted_lines, gold_line, human_labels,
+    load_bundle, merge_candidates, merge_effect, rule_line)
+from eurlex_ontology_generation.nonfit.triage import card_key
 
 from .test_nonfit_cards import ACT, make_card
 
@@ -368,10 +369,7 @@ def test_agreement_counts_only_real_verdicts(tmp_path):
 
 def test_agent_lines_are_never_trust_evidence(tmp_path):
     """Jernej 2026-12-22: an agent works his queue; its verdicts must stay apart from his (T25 trust)."""
-    from eurlex_ontology_generation.nonfit.decisions import is_agent
-    from eurlex_ontology_generation.nonfit.review import agreement, human_labels
-    from eurlex_ontology_generation.nonfit.triage import card_key
-    card = make_card(case_ids=["k1", "k2", "k3"], gate={"passed": True})
+    card =make_card(case_ids=["k1", "k2", "k3"], gate={"passed": True})
     other = make_card(card_id="C-other-99", case_ids=["m1", "m2"], gate={"passed": True})
     b = Bundle(folder=tmp_path, cards=[card, other], cases={})
     b.triage = {c.card_id: {"key": card_key(c, c.case_ids), "verdict": v} for c, v in (
