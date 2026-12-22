@@ -366,6 +366,33 @@ def test_agreement_counts_only_real_verdicts(tmp_path):
     assert agreement(b)["tiers"]["sure_fit"] == {"agree": 0, "disagree": 0}
 
 
+def test_agent_lines_are_never_trust_evidence(tmp_path):
+    """Jernej 2026-12-22: an agent works his queue; its verdicts must stay apart from his (T25 trust)."""
+    from eurlex_ontology_generation.nonfit.decisions import is_agent
+    from eurlex_ontology_generation.nonfit.review import agreement, human_labels
+    from eurlex_ontology_generation.nonfit.triage import card_key
+    card = make_card(case_ids=["k1", "k2", "k3"], gate={"passed": True})
+    other = make_card(card_id="C-other-99", case_ids=["m1", "m2"], gate={"passed": True})
+    b = Bundle(folder=tmp_path, cards=[card, other], cases={})
+    b.triage = {c.card_id: {"key": card_key(c, c.case_ids), "verdict": v} for c, v in (
+        (card, _agent(k1=(True, "high"), k2=(False, "high"), k3=(True, "high"))),
+        (other, _agent(m1=(True, "high"), m2=(True, "high"))))}
+    agent = "agent (for Jernej)"
+    d = make_decision(card, "case", who=agent, case_id="k1", verdict="accept", via="agent")
+    assert d["via"] == "agent" and is_agent(d) and not is_agent({"who": "Jernej", "via": "click"})
+    append(b.decisions_path, d)
+    append(b.decisions_path, make_decision(card, "case", who=agent, case_id="k3", verdict="accept"))  # click, by agent
+    append(b.decisions_path, make_decision(card, "approve_partial", who=agent, cases_out=["k2"]))
+    append(b.decisions_path, make_decision(other, "approve", who=agent))
+    st = b.states()
+    assert st[card.card_id].by_agent and st[card.card_id].status == "approved"
+    assert human_labels(b) == []                                    # no click, excluded or implicit labels
+    a = agreement(b)
+    assert all(v == {"agree": 0, "disagree": 0} for v in a["tiers"].values()) and a["cards"]["agree"] == 0
+    append(b.decisions_path, make_decision(other, "approve", who="Jernej"))   # his own decision counts again
+    assert not b.states()[other.card_id].by_agent and agreement(b)["cards"]["agree"] == 1
+
+
 def test_triage_writes_verdicts_and_pays_once(tmp_path, monkeypatch):
     from eurlex_ontology_generation.nonfit import triage as T
     from eurlex_ontology_generation.utils import llm_client

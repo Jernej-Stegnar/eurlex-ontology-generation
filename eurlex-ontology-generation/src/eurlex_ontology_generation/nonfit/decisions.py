@@ -42,13 +42,21 @@ REJECT_REASONS = {
 # group = one click applied the agent's verdict to many cases (not a verdict of the reviewer's own);
 # auto = accepted by the dashboard because the case's score band earned trust (T25, not the reviewer's own);
 # audit = a case of a trusted band held back and judged by the reviewer (1 in 10; counts as the reviewer's own)
-VIA = ("click", "sample", "group", "auto", "audit")
+# agent = judged by an agent working the queue on the reviewer's behalf (Jernej 2026-12-22); never the reviewer's
+# own, so it never counts as trust evidence (T25)
+VIA = ("click", "sample", "group", "auto", "audit", "agent")
+AGENT_WHO = "agent"   # a `who` starting with this marks a line written by an agent, not by the reviewer
 STATUS_OF = {"approve": "approved", "approve_partial": "approved", "reject": "rejected", "merge": "merged",
              "one_off": "one-off", "reopen": "proposed"}
 
 
 class DecisionError(ValueError):
     pass
+
+
+def is_agent(decision: dict) -> bool:
+    """True for a line an agent wrote on the reviewer's behalf (``via: agent`` or a `who` starting with "agent")."""
+    return decision.get("via") == "agent" or str(decision.get("who", "")).strip().lower().startswith(AGENT_WHO)
 
 
 def make_decision(card: Card, action: str, *, who: str, reason: str = "", cases_out: list[str] | None = None,
@@ -159,6 +167,7 @@ class CardState:
     reason: str = ""
     history: list[dict] = field(default_factory=list)
     case_verdicts: dict[str, dict] = field(default_factory=dict)   # case_id -> last `case` line (accept / reject)
+    by_agent: bool = False          # the last status decision was written by an agent, not by the reviewer
 
 
 def card_states(cards: list[Card], decisions: list[dict]) -> dict[str, CardState]:
@@ -185,6 +194,7 @@ def card_states(cards: list[Card], decisions: list[dict]) -> dict[str, CardState
         s.cases_out = list(d.get("cases_out", [])) if d["action"] == "approve_partial" else []
         s.merge_into = d.get("merge_into", "") if d["action"] == "merge" else ""
         s.reason = d.get("reason", "")
+        s.by_agent = is_agent(d)
     return states
 
 

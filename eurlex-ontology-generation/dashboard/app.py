@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from eurlex_ontology_generation.nonfit.catalog import build_catalog  # noqa: E402
 from eurlex_ontology_generation.nonfit.context import article_context  # noqa: E402
 from eurlex_ontology_generation.nonfit.decisions import (  # noqa: E402
-    REJECT_REASONS, DecisionError, append, make_band_decision, make_decision)
+    REJECT_REASONS, DecisionError, append, is_agent, make_band_decision, make_decision)
 from eurlex_ontology_generation.nonfit.impact import effect  # noqa: E402
 from eurlex_ontology_generation.nonfit.confidence import family_line, load_anchors  # noqa: E402
 from eurlex_ontology_generation.nonfit.review import (  # noqa: E402
@@ -206,6 +206,8 @@ def judge_lists(card) -> tuple[list[dict], list[dict], list[dict]]:
 
 
 def via_of(r: dict) -> str:
+    if is_agent({"who": st.session_state.get("who", "")}):     # an agent reviewing on Jernej's behalf (2026-12-22)
+        return "agent"
     return "audit" if r.get("audit") else "click"
 
 

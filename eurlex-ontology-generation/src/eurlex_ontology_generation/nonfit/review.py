@@ -14,7 +14,7 @@ from pathlib import Path
 from .cards import Card, read_cards
 from .cases import Case, read_cases
 from .confidence import gates, score
-from .decisions import CardState, card_states, merged_cases, read
+from .decisions import CardState, card_states, is_agent, merged_cases, read
 
 EURLEX = "https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:{celex}"
 _QUOTE = re.compile(r'eo:quote\s+"((?:[^"\\]|\\.)*)"')
@@ -402,7 +402,9 @@ def human_labels(bundle: Bundle, states: dict[str, CardState] | None = None) -> 
     - ``approved card``: a case of an approved card with neither (an implicit accept: weaker evidence).
     Cases decided by one click on an agent-sure group, or accepted by a trusted score band, are not labels (they
     would only repeat the agent or the band). ``sample`` and ``audit`` lines are the reviewer's own (T21, T25).
-    Cases merged in from other cards count too when the reviewer judged them on the target (``click`` etc.)."""
+    Cases merged in from other cards count too when the reviewer judged them on the target (``click`` etc.).
+    Lines an agent wrote on the reviewer's behalf (``is_agent``; Jernej 2026-12-22) are never labels, and a card
+    whose status an agent decided gives no ``excluded`` / ``approved card`` labels."""
     states = states or bundle.states()
     out = []
     for c in bundle.cards:
@@ -410,15 +412,16 @@ def human_labels(bundle: Bundle, states: dict[str, CardState] | None = None) -> 
         if s is None:
             continue
         for cid, v in s.case_verdicts.items():
-            if cid not in c.case_ids and v.get("via", "click") in OWN_VIA and v.get("verdict") in ("accept", "reject"):
+            if (cid not in c.case_ids and v.get("via", "click") in OWN_VIA and not is_agent(v)
+                    and v.get("verdict") in ("accept", "reject")):
                 out.append({"card_id": c.card_id, "case_id": cid, "label": v["verdict"],
                             "source": v.get("via", "click"), "reason_code": v.get("reason_code", "")})
         for cid in c.case_ids:
             v = s.case_verdicts.get(cid)
-            if v and v.get("via", "click") in OWN_VIA:
+            if v and v.get("via", "click") in OWN_VIA and not is_agent(v):
                 out.append({"card_id": c.card_id, "case_id": cid, "label": v["verdict"],
                             "source": v.get("via", "click"), "reason_code": v.get("reason_code", "")})
-            elif v:
+            elif v or s.by_agent:
                 continue
             elif cid in s.cases_out:
                 out.append({"card_id": c.card_id, "case_id": cid, "label": "reject", "source": "excluded",
@@ -453,7 +456,7 @@ def agreement(bundle: Bundle, states: dict[str, CardState] | None = None) -> dic
     cards = {"agree": 0, "disagree": 0, "pairs": []}
     for c in bundle.cards:
         s, a = states.get(c.card_id), bundle.agent(c)
-        if not a or s is None or s.status not in ("approved", "rejected"):
+        if not a or s is None or s.status not in ("approved", "rejected") or s.by_agent:
             continue
         same = (s.status == "approved") == bool(a.get("approve"))
         cards["agree" if same else "disagree"] += 1
