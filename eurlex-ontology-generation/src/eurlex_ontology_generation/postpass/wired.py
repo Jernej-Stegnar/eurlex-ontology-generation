@@ -64,7 +64,7 @@ class Settings:
     cache_only: bool = False  # a cache miss raises instead of calling the model
     repair: bool = True  # verify + repair (postpass.repair)
     exceptions: bool = False  # exception links (postpass.exceptions), after the repair
-    embed_url: str = ""  # Ollama base URL for all-minilm, used to propose exception targets
+    embed_url: str = ""  # Ollama base URL of all-minilm, proposes exception targets
 
 
 def _sha(onto: dict) -> str:
@@ -194,7 +194,9 @@ def run_exceptions(run: str | Path, report: str | Path, cfg: Settings) -> dict:
     ``--exceptions``) and ``exceptions.json``. Rules are placed by their verbatim quote."""
     report = Path(report)
     report.mkdir(parents=True, exist_ok=True)
-    cache = JsonCache(cfg.cache_path or report / "cache.jsonl", read_only=cfg.cache_only)
+    cache = JsonCache(
+        cfg.cache_path or report / "cache.jsonl", read_only=cfg.cache_only
+    )
     embed = {"provider": "ollama", "base_url": cfg.embed_url} if cfg.embed_url else {}
     rep = L.link_run(load_run(run, cfg.final), cfg.backend, cfg.model, cache, embed)
     cols = ["source", "target", "relation", "how", "reason"]
@@ -266,14 +268,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--model", default="", help="default: postpass.model")
     ap.add_argument("--env-file", default="", help="KEY=value file with the API key")
-    ap.add_argument("--exceptions", action="store_true", help="stored run: also link exceptions")
-    ap.add_argument("--no-repair", action="store_true", help="stored run: skip verify + repair")
-    ap.add_argument("--embed-url", default="", help="stored run: Ollama URL for all-minilm")
+    ap.add_argument(
+        "--exceptions", action="store_true", help="stored run: also link exceptions"
+    )
+    ap.add_argument(
+        "--no-repair", action="store_true", help="stored run: skip verify + repair"
+    )
+    ap.add_argument(
+        "--embed-url", default="", help="stored run: Ollama URL for all-minilm"
+    )
     a = ap.parse_args(argv)
 
     if a.backend_run:
         backend, model = claude_backend(a.backend_run), a.model or "claude-sonnet-5-5"
-        switches = {"repair": not a.no_repair, "exceptions": a.exceptions, "embed_url": a.embed_url}
+        switches = {
+            "repair": not a.no_repair,
+            "exceptions": a.exceptions,
+            "embed_url": a.embed_url,
+        }
     else:
         own = Path(a.project) / "conf" / a.env / "parameters_postpass.yml"
         if a.env and a.env != "local" and not own.is_file():
@@ -283,7 +295,9 @@ def main(argv: list[str] | None = None) -> int:
         params = load_settings(a.project, a.env)
         switches = _switches(params)
         if not (switches["repair"] or switches["exceptions"]):
-            _say("postpass.repair and postpass.exceptions are off: outputs left as the pipeline wrote them")
+            _say(
+                "postpass.repair and postpass.exceptions are off: outputs left as the pipeline wrote them"
+            )
             return 0
         backend, model = dict(params["llm_backend"]), a.model or params["model"]
 

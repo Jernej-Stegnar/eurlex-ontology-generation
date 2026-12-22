@@ -250,11 +250,14 @@ def test_exceptions_are_off_by_default_and_on_they_only_write_a_links_report(
         "exceptions": False,
         "embed_url": "",
     }
-    project = _project(tmp_path, OFF.replace("repair: false", "repair: false\n  exceptions: true"))
+    project = _project(
+        tmp_path, OFF.replace("repair: false", "repair: false\n  exceptions: true")
+    )
     before = _digest(project / "data")
     report = tmp_path / "run" / "postpass"
     assert W.main(["--project", str(project), "--report", str(report)]) == 0
-    assert _digest(project / "data") == before and model == []  # rules untouched, no repair
+    # rules untouched, no repair
+    assert _digest(project / "data") == before and model == []
     links = pd.read_csv(report / "exception_links.csv")
     assert list(links.columns) == ["source", "target", "relation", "how", "reason"]
     rules_in_run = sum(1 for c in load_run(project) for _ in iter_rules(c.ontology))

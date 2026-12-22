@@ -222,7 +222,9 @@ def test_meta_model_names_never_become_entities(world):
 
 def test_exception_links_become_eo_overrides_between_kept_rules_only(world):
     _build(world, _good_chunk())
-    assert (None, EO.overrides, None) not in Graph().parse(world["out"] / f"{CELEX}.ttl")
+    assert (None, EO.overrides, None) not in Graph().parse(
+        world["out"] / f"{CELEX}.ttl"
+    )
     links = world["out"].parent / "exception_links.csv"
     links.write_text(
         "source,target,relation,how,reason\n"
